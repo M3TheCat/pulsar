@@ -8,15 +8,21 @@ pub enum Provider {
     Claude,
     Codex,
     Ollama,
+    /// Antigravity-Kommandozeile (`agy`)
+    Agy,
+    OpenCode,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Ollama];
+    /// Reihenfolge in der Oberflaeche. Der Index in Listen (`usage`, `have`) ist `p as usize`.
+    pub const ALL: [Provider; 5] = [Provider::Claude, Provider::Codex, Provider::Agy, Provider::OpenCode, Provider::Ollama];
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "Claude Code",
             Provider::Codex => "Codex",
             Provider::Ollama => "Ollama (lokal)",
+            Provider::Agy => "Antigravity",
+            Provider::OpenCode => "OpenCode",
         }
     }
 }
@@ -42,6 +48,11 @@ impl ModelSel {
             (Provider::Codex, false) => format!("Codex · {}", self.m),
             (Provider::Ollama, true) => "Lokales Modell wählen".into(),
             (Provider::Ollama, false) => self.m.clone(),
+            (Provider::Agy, true) => "Antigravity".into(),
+            (Provider::Agy, false) => format!("Antigravity · {}", self.m),
+            (Provider::OpenCode, true) => "OpenCode".into(),
+            // "anbieter/modell": der Anbieter steht davor, angezeigt wird nur das Modell
+            (Provider::OpenCode, false) => format!("OpenCode · {}", self.m.rsplit('/').next().unwrap_or(&self.m)),
         }
     }
 }
@@ -57,6 +68,8 @@ pub enum Role {
     Assistant,
     Tool,
     Error,
+    /// Aufgabenliste des Modells; `detail` hat je Zeile "Status<Tab>Text" (0 offen, 1 laeuft, 2 fertig)
+    Plan,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -86,6 +99,8 @@ pub struct Chat {
     pub dir: String,
     pub session: Option<String>,
     pub msgs: Vec<Msg>,
+    /// Angeheftete Chats stehen in der Seitenleiste oben.
+    pub pinned: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -157,7 +172,8 @@ pub struct Data {
     pub last: ModelSel,
     pub dir: String,
     pub chats: Vec<Chat>,
-    pub usage: [Book; 3],
+    /// Statistik je Anbieter, Index = `Provider as usize` (aeltere Dateien haben weniger Eintraege)
+    pub usage: Vec<Book>,
     pub follow_system: bool,
     pub zoom: f32,
     pub enter_send: bool,
@@ -166,6 +182,26 @@ pub struct Data {
     pub notify: bool,
     /// Ollama GPU layers per model; missing = automatic, 0 = CPU only.
     pub gpu_layers: std::collections::HashMap<String, i64>,
+    /// Limit-Anzeige: 0 = Rand um die Chatbox, 1 = kleiner Kreis, 2 = aus
+    pub limit_view: u8,
+    /// Welches Limit: 0 = das hoehere von beiden, 1 = 5 Stunden, 2 = Woche
+    pub limit_which: u8,
+    /// Eigene Farbe (RGB); None = Textfarbe des Designs
+    pub limit_color: Option<[u8; 3]>,
+    /// Ab 90 % rot faerben
+    pub limit_red: bool,
+    /// Geteilte Ansicht: zwei Chat-Fenster nebeneinander
+    pub split: bool,
+    /// Modell fuer neue Chats im zweiten Fenster
+    pub last2: ModelSel,
+    /// Chat im zweiten Fenster (0 = neuer Chat)
+    pub cur2: u64,
+    /// Weitergabe der Antwort an das andere Fenster: 0 aus, 1 A nach B, 2 A und B im Wechsel
+    pub relay: u8,
+    /// Wie oft eine Antwort automatisch weitergegeben wird (je Nachricht des Nutzers)
+    pub relay_rounds: u8,
+    /// Text vor der weitergegebenen Antwort; {modell} wird durch den Namen des Modells ersetzt
+    pub relay_prompt: String,
 }
 
 impl Default for Data {
@@ -183,7 +219,17 @@ impl Default for Data {
             last: ModelSel::default(),
             dir: home().to_string_lossy().into(),
             chats: vec![],
-            usage: Default::default(),
+            usage: vec![Book::default(); Provider::ALL.len()],
+            limit_view: 0,
+            limit_which: 0,
+            limit_color: None,
+            limit_red: true,
+            split: false,
+            last2: ModelSel { p: Provider::Codex, m: String::new() },
+            cur2: 0,
+            relay: 0,
+            relay_rounds: 2,
+            relay_prompt: "Das ist die Antwort von {modell}. Bitte prüfe sie kritisch, ergänze oder korrigiere sie und antworte knapp.".into(),
         }
     }
 }
@@ -202,10 +248,10 @@ impl Data {
                 let _ = std::fs::copy(&old, Self::path());
             }
         }
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let mut d: Data = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // aeltere Dateien kennen nur drei Anbieter: fehlende Statistik-Eintraege auffuellen
+        d.usage.resize_with(Provider::ALL.len(), Default::default);
+        d
     }
     pub fn save(&self) {
         let p = Self::path();
@@ -231,4 +277,29 @@ pub fn now() -> u64 {
 
 pub fn today() -> u64 {
     now() / 86400
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_data_with_three_providers_still_loads() {
+        let old = r#"{"usage":[{"day":1,"today":{},"total":{"requests":7},"limits":[]},{},{}],"chats":[{"id":5,"title":"alt","model":{"p":"Codex","m":""},"msgs":[]}]}"#;
+        let mut d: Data = serde_json::from_str(old).expect("alte Datei muss lesbar bleiben");
+        d.usage.resize_with(Provider::ALL.len(), Default::default);
+        assert_eq!(d.usage.len(), 5);
+        assert_eq!(d.usage[0].total.requests, 7);
+        assert_eq!(d.chats[0].model.p, Provider::Codex);
+        // neue Anbieter: Index = Enum-Wert
+        assert_eq!(Provider::Agy as usize, 3);
+        assert_eq!(Provider::OpenCode as usize, 4);
+        assert!(Provider::ALL.iter().all(|p| (*p as usize) < 5));
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(ModelSel { p: Provider::OpenCode, m: "opencode/big-pickle".into() }.label(), "OpenCode · big-pickle");
+        assert_eq!(ModelSel { p: Provider::Agy, m: "gemini-4-hydrogen-low".into() }.label(), "Antigravity · gemini-4-hydrogen-low");
+    }
 }

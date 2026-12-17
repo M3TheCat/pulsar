@@ -18,12 +18,82 @@ pub const OLLAMA_DEFAULT: &str = "http://127.0.0.1:11434";
 pub enum Ev {
     Text(String, bool), // text, starts a new block
     Tool(String, String), // title, detail
+    Plan(Vec<PlanItem>),  // Aufgabenliste des Modells (ersetzt die vorige Liste dieser Antwort)
     ToolOut(String),      // output appended to the last tool step
     Session(String),
     Usage(Usage),
     Limits(Vec<Limit>),
     Error(String),
     Done,
+}
+
+/// Ein Schritt der Aufgabenliste: (0 offen / 1 laeuft / 2 fertig, Text)
+pub type PlanItem = (u8, String);
+
+fn plan_state(s: &str) -> u8 {
+    match s {
+        "completed" | "done" => 2,
+        "in_progress" => 1,
+        _ => 0,
+    }
+}
+
+/// Aufgabenliste aus einem Tool-Aufruf von Claude Code: "TodoWrite" liefert die ganze Liste,
+/// "TaskCreate"/"TaskUpdate" aendern sie schrittweise (`tasks` merkt sich den Stand).
+fn claude_plan(name: &str, i: &Value, tasks: &mut Vec<(String, String, u8)>) -> Option<Vec<PlanItem>> {
+    match name {
+        "TodoWrite" => Some(
+            i["todos"]
+                .as_array()?
+                .iter()
+                .filter_map(|t| Some((plan_state(t["status"].as_str().unwrap_or("")), t["content"].as_str().or(t["subject"].as_str())?.to_string())))
+                .collect(),
+        ),
+        "TaskCreate" => {
+            let id = (tasks.len() + 1).to_string();
+            tasks.push((id, i["subject"].as_str()?.to_string(), 0));
+            Some(tasks.iter().map(|t| (t.2, t.1.clone())).collect())
+        }
+        "TaskUpdate" => {
+            let id = i["taskId"].as_str().map(String::from).or_else(|| i["taskId"].as_u64().map(|n| n.to_string()))?;
+            if i["status"].as_str() == Some("deleted") {
+                tasks.retain(|t| t.0 != id);
+            } else {
+                let t = tasks.iter_mut().find(|t| t.0 == id)?;
+                if let Some(st) = i["status"].as_str() {
+                    t.2 = plan_state(st);
+                }
+                if let Some(sj) = i["subject"].as_str() {
+                    t.1 = sj.to_string();
+                }
+            }
+            Some(tasks.iter().map(|t| (t.2, t.1.clone())).collect())
+        }
+        _ => None,
+    }
+}
+
+/// Aufgabenliste von Codex ("todo_list": items mit text und completed). Codex markiert keinen
+/// laufenden Schritt, deshalb gilt der erste offene als laufend.
+fn codex_plan(item: &Value) -> Option<Vec<PlanItem>> {
+    let mut active_seen = false;
+    Some(
+        item["items"]
+            .as_array()?
+            .iter()
+            .map(|t| {
+                let st = if t["completed"].as_bool().unwrap_or(false) {
+                    2
+                } else if !active_seen {
+                    active_seen = true;
+                    1
+                } else {
+                    0
+                };
+                (st, t["text"].as_str().unwrap_or("").to_string())
+            })
+            .collect(),
+    )
 }
 
 #[derive(Default)]
@@ -123,6 +193,8 @@ pub fn start(r: Req, ctx: egui::Context) -> Job {
             Provider::Claude => claude(&r, &tx, &c),
             Provider::Codex => codex(&r, &tx, &c),
             Provider::Ollama => ollama(&r, &tx, &c),
+            Provider::Agy => agy(&r, &tx, &c),
+            Provider::OpenCode => opencode(&r, &tx, &c),
         };
         if let Err(e) = res {
             if !c.stop.load(SeqCst) {
@@ -139,6 +211,8 @@ pub fn login(p: Provider) {
     let (name, extra): (&str, &[&str]) = match p {
         Provider::Claude => ("claude", &[]),
         Provider::Codex => ("codex", &["login"]),
+        Provider::Agy => ("agy", &["login"]),
+        Provider::OpenCode => ("opencode", &["auth", "login"]),
         Provider::Ollama => return,
     };
     let exe = find_exe(name).map_or(name.to_string(), |e| e.to_string_lossy().into());
@@ -163,6 +237,18 @@ fn n(v: &Value, k: &str) -> u64 {
 }
 
 fn find_exe(name: &str) -> Option<PathBuf> {
+    // Programme, die ueber ein .cmd/.ps1 gestartet wuerden, direkt als .exe nehmen (kein Quoting-Ärger,
+    // Prompt per Standardeingabe)
+    let appdata = PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
+    let local = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default());
+    let direct = match name {
+        "opencode" => Some(appdata.join("npm").join("node_modules").join("opencode-ai").join("bin").join("opencode.exe")),
+        "agy" => Some(local.join("agy").join("bin").join("agy.exe")),
+        _ => None,
+    };
+    if let Some(d) = direct.filter(|d| d.exists()) {
+        return Some(d);
+    }
     let out = hidden("where.exe").arg(name).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     let list: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -196,7 +282,7 @@ fn winget_exe(name: &str) -> Option<PathBuf> {
 
 #[derive(Default)]
 pub struct Setup {
-    pub have: [Option<bool>; 3],
+    pub have: [Option<bool>; 5], // Index = Provider as usize
     pub busy: Option<Provider>,
     pub msg: String,
 }
@@ -206,6 +292,8 @@ fn exe_name(p: Provider) -> &'static str {
         Provider::Claude => "claude",
         Provider::Codex => "codex",
         Provider::Ollama => "ollama",
+        Provider::Agy => "agy",
+        Provider::OpenCode => "opencode",
     }
 }
 
@@ -225,7 +313,10 @@ fn refresh_path() {
 pub fn check(s: Arc<Mutex<Setup>>, ctx: egui::Context) {
     std::thread::spawn(move || {
         refresh_path();
-        let have = Provider::ALL.map(|p| Some(find_exe(exe_name(p)).is_some()));
+        let mut have = [None; 5];
+        for p in Provider::ALL {
+            have[p as usize] = Some(find_exe(exe_name(p)).is_some());
+        }
         s.lock().unwrap().have = have;
         ctx.request_repaint();
     });
@@ -245,6 +336,9 @@ pub fn install(list: Vec<Provider>, s: Arc<Mutex<Setup>>, ctx: egui::Context) {
                 Provider::Claude => "irm https://claude.ai/install.ps1 | iex".to_string(),
                 Provider::Codex => format!("winget install --id OpenAI.Codex {WG}"),
                 Provider::Ollama => format!("winget install --id Ollama.Ollama {WG}"),
+                Provider::OpenCode => "npm i -g opencode-ai".to_string(),
+                // Antigravity bringt die Kommandozeile `agy` mit der Antigravity-Installation mit
+                Provider::Agy => "Write-Error 'Antigravity bitte von antigravity.google installieren (enthaelt agy).'".to_string(),
             };
             let out = hidden("powershell")
                 .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
@@ -272,7 +366,12 @@ pub fn install(list: Vec<Provider>, s: Arc<Mutex<Setup>>, ctx: egui::Context) {
 }
 
 /// Spawns the CLI hidden, writes the prompt to stdin, feeds each JSON line to `on`.
-fn run_cli(exe: &Path, args: &[String], r: &Req, ctl: &Ctl, mut on: impl FnMut(&Value)) -> Result<(), String> {
+fn run_cli(exe: &Path, args: &[String], r: &Req, ctl: &Ctl, on: impl FnMut(&Value)) -> Result<(), String> {
+    run_cli_stdin(exe, args, r, ctl, Some(cli_prompt(r)), on)
+}
+
+/// Wie `run_cli`; `stdin_text` None = nichts an die Standardeingabe schicken (Prompt steht in den Argumenten).
+fn run_cli_stdin(exe: &Path, args: &[String], r: &Req, ctl: &Ctl, stdin_text: Option<String>, mut on: impl FnMut(&Value)) -> Result<(), String> {
     let mut child = hidden(exe)
         .args(args)
         .current_dir(&r.dir)
@@ -283,9 +382,11 @@ fn run_cli(exe: &Path, args: &[String], r: &Req, ctl: &Ctl, mut on: impl FnMut(&
         .map_err(|e| format!("Start fehlgeschlagen: {e}"))?;
     *ctl.pid.lock().unwrap() = Some(child.id());
     let mut si = child.stdin.take().unwrap();
-    let prompt = cli_prompt(r);
     std::thread::spawn(move || {
-        let _ = si.write_all(prompt.as_bytes());
+        if let Some(t) = stdin_text {
+            let _ = si.write_all(t.as_bytes());
+        }
+        // si wird hier geschlossen
     });
     let mut se = child.stderr.take().unwrap();
     let err = std::thread::spawn(move || {
@@ -313,10 +414,278 @@ fn run_cli(exe: &Path, args: &[String], r: &Req, ctl: &Ctl, mut on: impl FnMut(&
     }
 }
 
+// ---------- Antigravity (agy) ----------
+
+/// Die letzten `n` Zeichen (Prompts stehen bei agy in den Argumenten, Windows begrenzt deren Laenge).
+fn tail_chars(s: &str, n: usize) -> String {
+    let c: Vec<char> = s.chars().collect();
+    if c.len() <= n { s.to_string() } else { c[c.len() - n..].iter().collect() }
+}
+
+/// Erster kurzer Textwert eines Werkzeug-Aufrufs (Befehl, Pfad, Suchmuster ...) als Titelzusatz.
+fn first_param(i: &Value) -> String {
+    if let Some(o) = i.as_object() {
+        for k in ["command", "CommandLine", "filePath", "file_path", "AbsolutePath", "TargetFile", "path", "pattern", "Query", "query", "url", "Url", "description"] {
+            if let Some(t) = o.get(k).and_then(|x| x.as_str()) {
+                return t.to_string();
+            }
+        }
+        if let Some(t) = o.values().find_map(|x| x.as_str()) {
+            return t.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Ein Ereignis des Antigravity-Streams (`--output-format stream-json`) in Pulsar-Ereignisse umsetzen.
+/// Beobachtet: `init`, `step_update` (step_type user_input / agent_response / tool, state ACTIVE / DONE,
+/// text_delta, tool_info) und `result` (status, usage).
+fn agy_event(v: &Value, last_step: &mut Option<i64>, out: &mut Vec<Ev>) {
+    match v["event"].as_str().unwrap_or("") {
+        "init" => {
+            if let Some(id) = v["conversation_id"].as_str().or(v["init"]["conversation_id"].as_str()) {
+                out.push(Ev::Session(id.into()));
+            }
+        }
+        "step_update" => {
+            let su = &v["step_update"];
+            match su["step_type"].as_str().unwrap_or("") {
+                "agent_response" => {
+                    if let Some(d) = su["text_delta"].as_str().filter(|d| !d.is_empty()) {
+                        let idx = su["step_index"].as_i64();
+                        // ein neuer Antwort-Schritt beginnt einen neuen Absatz
+                        let new_block = *last_step != idx;
+                        *last_step = idx;
+                        out.push(Ev::Text(d.into(), new_block));
+                    }
+                }
+                "tool" if su["state"] == "DONE" => {
+                    let ti = &su["tool_info"];
+                    let name = su["tool_name"].as_str().or(ti["name"].as_str()).unwrap_or("Tool");
+                    let params = &ti["parameters"];
+                    let mut detail = match params["CommandLine"].as_str() {
+                        Some(c) => format!("$ {c}"),
+                        None => serde_json::to_string_pretty(params).unwrap_or_default(),
+                    };
+                    if let Some(o) = ti["output"].as_str().filter(|o| !o.trim().is_empty()) {
+                        detail += &format!("\n\n{}", o.trim());
+                    }
+                    if let Some(e) = ti["error"]["message"].as_str() {
+                        detail += &format!("\n\nFehler: {e}");
+                    }
+                    out.push(Ev::Tool(format!("{name} {}", trunc(&first_param(params), 140)), trunc(&detail, 6000)));
+                }
+                _ => {}
+            }
+        }
+        "result" => {
+            let r = &v["result"];
+            let u = &r["usage"];
+            // ein fehlgeschlagener Lauf ohne Token zaehlt nicht als Anfrage
+            if r["status"] == "SUCCESS" || n(u, "total_tokens") > 0 {
+                out.push(Ev::Usage(Usage {
+                    requests: 1,
+                    input: n(u, "input_tokens"),
+                    output: n(u, "output_tokens") + n(u, "thinking_tokens"),
+                    cached: n(u, "cache_read_tokens"),
+                    cost: 0.0,
+                }));
+            }
+            if r["status"].as_str().is_some_and(|s| s != "SUCCESS") {
+                let msg = r["error"].as_str().map(String::from).unwrap_or_else(|| format!("Antigravity meldet {}", r["status"].as_str().unwrap_or("einen Fehler")));
+                out.push(Ev::Error(msg));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// "2026-12-23T07:37:14Z" -> Unix-Sekunden (UTC); mehr braucht `agy usage` nicht.
+fn iso_to_unix(s: &str) -> Option<u64> {
+    let (d, t) = s.trim().trim_end_matches('Z').split_once('T')?;
+    let mut dp = d.split('-').map(|x| x.parse::<i64>().ok());
+    let (y, m, day) = (dp.next()??, dp.next()??, dp.next()??);
+    let mut tp = t.split(':').map(|x| x.split('.').next().and_then(|x| x.parse::<i64>().ok()));
+    let (hh, mm, ss) = (tp.next()??, tp.next()??, tp.next()??);
+    // Tage seit 1970 (Algorithmus "days_from_civil")
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + hh * 3600 + mm * 60 + ss).ok()
+}
+
+/// Ausgabe von `agy usage` (Zeilen: Name <Tab> Art <Tab> "32%" verbleibend <Tab> Reset) in Limits umsetzen.
+fn agy_limits(text: &str) -> Vec<Limit> {
+    let mut out: Vec<Limit> = vec![];
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 3 {
+            continue;
+        }
+        let kind = f[1].to_lowercase();
+        let label = if kind.contains("week") {
+            LIMIT_WEEK
+        } else if kind.contains("5") && kind.contains("hour") {
+            LIMIT_5H
+        } else {
+            continue;
+        };
+        let Some(remaining) = f[2].trim().trim_end_matches('%').parse::<f32>().ok() else { continue };
+        if out.iter().any(|l| l.label == label) {
+            continue;
+        }
+        out.push(Limit { label: label.into(), pct: Some((100.0 - remaining).clamp(0.0, 100.0)), reset: f.get(3).and_then(|r| iso_to_unix(r)), status: "allowed".into() });
+    }
+    out
+}
+
+fn agy(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
+    let exe = find_exe("agy").ok_or("Antigravity (agy) ist nicht installiert. Eine Anleitung steht unter Einstellungen → Konten → Antigravity → Anleitung.")?;
+    // Der Prompt steht direkt hinter -p (sonst wird das naechste Flag als Prompt gelesen)
+    let prompt = tail_chars(&cli_prompt(r), 24000);
+    let mut a: Vec<String> = vec!["-p".into(), prompt, "--output-format".into(), "stream-json".into()];
+    if !r.model.is_empty() {
+        a.extend(["--model".into(), r.model.clone()]);
+    }
+    // Auto: Dateien im Arbeitsordner aendern erlaubt; sonst nur planen/lesen
+    a.extend(["--mode".into(), (if r.auto { "auto" } else { "plan" }).into()]);
+    if let Some(s) = &r.session {
+        a.extend(["--conversation".into(), s.clone()]);
+    }
+    let mut last_step = None;
+    let mut fail = None;
+    let res = run_cli_stdin(&exe, &a, r, ctl, None, |v| {
+        let mut evs = vec![];
+        agy_event(v, &mut last_step, &mut evs);
+        for e in evs {
+            if let Ev::Error(m) = &e {
+                fail = Some(m.clone());
+            } else {
+                tx.send(e);
+            }
+        }
+    });
+    // Wochenlimit nach dem Lauf abfragen (kurz, ohne Modellaufruf)
+    if let Ok(o) = hidden(&exe).arg("usage").stdin(Stdio::null()).output() {
+        let l = agy_limits(&String::from_utf8_lossy(&o.stdout));
+        if !l.is_empty() {
+            tx.send(Ev::Limits(l));
+        }
+    }
+    res?;
+    fail.map_or(Ok(()), Err)
+}
+
+// ---------- OpenCode ----------
+
+#[derive(Default)]
+struct OcState {
+    session_sent: bool,
+    input: u64,
+    output: u64,
+    cached: u64,
+    cost: f64,
+}
+
+/// Ein Ereignis aus `opencode run --format json`. Beobachtet: `step_start`, `text` (part.text),
+/// `step_finish` (part.tokens, part.cost). Werkzeug-Schritte (`tool_use`) und `error` nach der Doku.
+fn opencode_event(v: &Value, st: &mut OcState, out: &mut Vec<Ev>) {
+    if !st.session_sent {
+        if let Some(id) = v["sessionID"].as_str() {
+            st.session_sent = true;
+            out.push(Ev::Session(id.into()));
+        }
+    }
+    let part = &v["part"];
+    match v["type"].as_str().unwrap_or("") {
+        "text" => {
+            if let Some(t) = part["text"].as_str().filter(|t| !t.is_empty()) {
+                out.push(Ev::Text(t.into(), true));
+            }
+        }
+        "tool_use" | "tool" => {
+            let state = &part["state"];
+            let status = state["status"].as_str().unwrap_or("");
+            if status != "completed" && status != "error" {
+                return;
+            }
+            let tool = part["tool"].as_str().unwrap_or("Tool");
+            let input = &state["input"];
+            if tool.eq_ignore_ascii_case("todowrite") {
+                if let Some(items) = input["todos"].as_array() {
+                    let plan: Vec<PlanItem> = items
+                        .iter()
+                        .filter_map(|t| Some((plan_state(t["status"].as_str().unwrap_or("")), t["content"].as_str()?.to_string())))
+                        .collect();
+                    out.push(Ev::Plan(plan));
+                    return;
+                }
+            }
+            let mut detail = match input["command"].as_str() {
+                Some(c) => format!("$ {c}"),
+                None => serde_json::to_string_pretty(input).unwrap_or_default(),
+            };
+            let result = state["output"].as_str().or(state["error"].as_str()).unwrap_or("");
+            if !result.trim().is_empty() {
+                detail += &format!("\n\n{}", result.trim());
+            }
+            let title = state["title"].as_str().map(String::from).filter(|t| !t.is_empty()).unwrap_or_else(|| first_param(input));
+            out.push(Ev::Tool(format!("{tool} {}", trunc(&title, 140)), trunc(&detail, 6000)));
+        }
+        "step_finish" => {
+            let t = &part["tokens"];
+            st.input += n(t, "input") + n(&t["cache"], "write");
+            st.output += n(t, "output") + n(t, "reasoning");
+            st.cached += n(&t["cache"], "read");
+            st.cost += part["cost"].as_f64().unwrap_or(0.0);
+        }
+        "error" => {
+            let e = &v["error"];
+            let msg = e["data"]["message"].as_str().or(e["message"].as_str()).or(e["name"].as_str()).or(v["message"].as_str()).unwrap_or("OpenCode meldet einen Fehler");
+            out.push(Ev::Error(msg.to_string()));
+        }
+        _ => {}
+    }
+}
+
+fn opencode(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
+    let exe = find_exe("opencode").ok_or("OpenCode ist nicht installiert (npm i -g opencode-ai). Eine Anleitung steht unter Einstellungen → Konten → OpenCode → Anleitung.")?;
+    // Der Prompt geht ueber die Standardeingabe (keine Laengenbegrenzung der Kommandozeile)
+    let mut a: Vec<String> = vec!["run".into(), "--format".into(), "json".into()];
+    if !r.model.is_empty() {
+        a.extend(["-m".into(), r.model.clone()]);
+    }
+    if let Some(s) = &r.session {
+        a.extend(["--session".into(), s.clone()]);
+    }
+    if r.auto {
+        a.push("--auto".into());
+    }
+    let mut st = OcState::default();
+    let mut fail = None;
+    let res = run_cli(&exe, &a, r, ctl, |v| {
+        let mut evs = vec![];
+        opencode_event(v, &mut st, &mut evs);
+        for e in evs {
+            if let Ev::Error(m) = &e {
+                fail = Some(m.clone());
+            } else {
+                tx.send(e);
+            }
+        }
+    });
+    tx.send(Ev::Usage(Usage { requests: 1, input: st.input, output: st.output, cached: st.cached, cost: st.cost }));
+    res?;
+    fail.map_or(Ok(()), Err)
+}
+
 // ---------- Claude Code ----------
 
 fn claude(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
-    let exe = find_exe("claude").ok_or("Claude Code ist nicht installiert (npm i -g @anthropic-ai/claude-code).")?;
+    let exe = find_exe("claude").ok_or("Claude Code ist nicht installiert. Eine Anleitung steht unter Einstellungen → Konten → Claude Code → Anleitung.")?;
     let mode = if r.auto { "auto" } else { "default" };
     match claude_run(&exe, r, tx, ctl, mode) {
         // older CLI / plan without auto mode -> fall back to auto-accepting edits
@@ -335,6 +704,7 @@ fn claude_run(exe: &Path, r: &Req, tx: &Tx, ctl: &Ctl, mode: &str) -> Result<(),
         a.extend(["--resume".into(), s.clone()]);
     }
     let mut fail = None;
+    let mut tasks: Vec<(String, String, u8)> = vec![];
     run_cli(exe, &a, r, ctl, |v| match v["type"].as_str().unwrap_or("") {
         "system" => {
             if let Some(s) = v["session_id"].as_str() {
@@ -346,6 +716,11 @@ fn claude_run(exe: &Path, r: &Req, tx: &Tx, ctl: &Ctl, mode: &str) -> Result<(),
                 match c["type"].as_str() {
                     Some("text") => tx.send(Ev::Text(c["text"].as_str().unwrap_or("").into(), true)),
                     Some("tool_use") => {
+                        // Aufgabenliste: als Karte statt als Werkzeug-Zeile zeigen
+                        if let Some(p) = claude_plan(c["name"].as_str().unwrap_or(""), &c["input"], &mut tasks) {
+                            tx.send(Ev::Plan(p));
+                            continue;
+                        }
                         let i = &c["input"];
                         let d = ["command", "file_path", "pattern", "url", "description"]
                             .iter()
@@ -451,13 +826,11 @@ fn claude_windows(v: &Value, path: &str, out: &mut Vec<Limit>) {
 // ---------- Codex ----------
 
 fn codex(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
-    let exe = find_exe("codex").ok_or("Codex ist nicht installiert (npm i -g @openai/codex).")?;
+    let exe = find_exe("codex").ok_or("Codex ist nicht installiert. Eine Anleitung steht unter Einstellungen → Konten → Codex → Anleitung.")?;
     let mut a: Vec<String> = vec!["exec".into(), "--json".into(), "--skip-git-repo-check".into()];
-    if r.auto {
-        a.push("--full-auto".into());
-    } else {
-        a.extend(["--sandbox".into(), "read-only".into()]);
-    }
+    // "--full-auto" gibt es in neueren Codex-Versionen nicht mehr: gleichwertig ist die Sandbox
+    // "workspace-write" (Arbeitsordner beschreibbar). Ohne Auto-Modus nur lesen.
+    a.extend(["--sandbox".into(), (if r.auto { "workspace-write" } else { "read-only" }).into()]);
     if !r.model.is_empty() {
         a.extend(["-m".into(), r.model.clone()]);
     }
@@ -475,9 +848,21 @@ fn codex(r: &Req, tx: &Tx, ctl: &Ctl) -> Result<(), String> {
                 tx.send(Ev::Session(s.into()));
             }
         }
+        "item.started" | "item.updated" => {
+            if v["item"]["type"] == "todo_list" {
+                if let Some(p) = codex_plan(&v["item"]) {
+                    tx.send(Ev::Plan(p));
+                }
+            }
+        }
         "item.completed" => {
             let i = &v["item"];
             match i["type"].as_str().unwrap_or("") {
+                "todo_list" => {
+                    if let Some(p) = codex_plan(i) {
+                        tx.send(Ev::Plan(p));
+                    }
+                }
                 "agent_message" => tx.send(Ev::Text(i["text"].as_str().unwrap_or("").into(), true)),
                 "command_execution" => {
                     let cmd = i["command"].as_str().unwrap_or("");
@@ -564,6 +949,27 @@ fn codex_limits() -> Vec<Limit> {
 }
 
 // ---------- Ollama ----------
+
+/// Modelle von Antigravity (`agy models`: Zeilen "id<Tab>Name"). Leer, wenn agy fehlt oder nicht antwortet.
+pub fn agy_models() -> Vec<(String, String)> {
+    let Some(exe) = find_exe("agy") else { return vec![] };
+    let Ok(o) = hidden(exe).arg("models").stdin(Stdio::null()).output() else { return vec![] };
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (id, name) = l.split_once('\t').unwrap_or((l.trim(), l.trim()));
+            let id = id.trim();
+            (!id.is_empty() && !id.contains(' ')).then(|| (id.to_string(), name.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Modelle von OpenCode (`opencode models`: Zeilen "anbieter/modell"). Leer, wenn OpenCode fehlt.
+pub fn opencode_models() -> Vec<String> {
+    let Some(exe) = find_exe("opencode") else { return vec![] };
+    let Ok(o) = hidden(exe).arg("models").stdin(Stdio::null()).output() else { return vec![] };
+    String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| l.contains('/') && !l.contains(' ')).map(String::from).collect()
+}
 
 pub fn ollama_models(url: &str) -> Option<Vec<String>> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
@@ -916,6 +1322,107 @@ fn shell(cmd: &str, dir: &str, ctl: &Ctl) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agy_stream_events() {
+        use super::Ev;
+        use serde_json::json;
+        let mut last = None;
+        let mut out = vec![];
+        // so sieht der echte Stream aus (init, Antwort in Stuecken, result)
+        for v in [
+            json!({"event":"init","conversation_id":"c-1","init":{"model":"m","cwd":"x","tools":[],"permission_mode":"request-review"}}),
+            json!({"event":"step_update","step_update":{"conversation_id":"c-1","step_index":0,"state":"DONE","step_type":"user_input"}}),
+            json!({"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"ok"}}),
+            json!({"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n","usage":{"input_tokens":9946}}}),
+            json!({"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"},"output":"hi\r\n"}}}),
+            json!({"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"Fertig"}}),
+            json!({"event":"result","result":{"conversation_id":"c-1","status":"SUCCESS","response":"ok\n","usage":{"input_tokens":9946,"output_tokens":2,"thinking_tokens":0,"cache_read_tokens":5,"total_tokens":9948}}}),
+        ] {
+            super::agy_event(&v, &mut last, &mut out);
+        }
+        let kinds: Vec<&str> = out.iter().map(|e| match e { Ev::Session(_) => "session", Ev::Text(_, true) => "text-new", Ev::Text(_, false) => "text", Ev::Tool(..) => "tool", Ev::Usage(_) => "usage", Ev::Error(_) => "error", _ => "?" }).collect();
+        // "ok" beginnt einen Block, das angehaengte "\n" gehoert zum selben Schritt, "Fertig" ist ein neuer Schritt
+        assert_eq!(kinds, vec!["session", "text-new", "text", "tool", "text-new", "usage"]);
+        if let Ev::Tool(t, d) = &out[3] {
+            assert!(t.starts_with("run_command echo hi"), "{t}");
+            assert!(d.contains("$ echo hi") && d.contains("hi"));
+        }
+        if let Ev::Usage(u) = &out[5] {
+            assert_eq!((u.requests, u.input, u.output, u.cached), (1, 9946, 2, 5));
+        }
+        // Fehler-Status
+        let mut o2 = vec![];
+        super::agy_event(&json!({"event":"result","result":{"status":"ERROR","error":"unknown model"}}), &mut last, &mut o2);
+        assert!(o2.iter().any(|e| matches!(e, Ev::Error(m) if m == "unknown model")));
+    }
+
+    #[test]
+    fn agy_usage_and_time() {
+        assert_eq!(super::iso_to_unix("1970-01-02T00:00:01Z"), Some(86401));
+        assert_eq!(super::iso_to_unix("2026-12-23T07:37:14Z"), Some(1798011434));
+        let l = super::agy_limits("Gemini Models\tWeekly Limit Remaining\t32%\t2026-12-23T07:37:14Z\n");
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].label, super::LIMIT_WEEK);
+        assert_eq!(l[0].pct, Some(68.0));
+        assert_eq!(l[0].reset, Some(1798011434));
+    }
+
+    #[test]
+    fn opencode_stream_events() {
+        use super::Ev;
+        use serde_json::json;
+        let mut st = super::OcState::default();
+        let mut out = vec![];
+        for v in [
+            json!({"type":"step_start","sessionID":"ses_1","part":{"type":"step-start"}}),
+            json!({"type":"text","sessionID":"ses_1","part":{"type":"text","text":"ok"}}),
+            json!({"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"a.txt","title":"ls"}}}),
+            json!({"type":"tool_use","sessionID":"ses_1","part":{"type":"tool","tool":"todowrite","state":{"status":"completed","input":{"todos":[{"content":"A","status":"completed"},{"content":"B","status":"in_progress"}]}}}}),
+            json!({"type":"step_finish","sessionID":"ses_1","part":{"type":"step-finish","reason":"stop","tokens":{"total":11985,"input":10190,"output":3,"reasoning":0,"cache":{"write":0,"read":1792}},"cost":0}}),
+            json!({"type":"error","error":{"name":"APIError","data":{"message":"kein Zugriff"}}}),
+        ] {
+            super::opencode_event(&v, &mut st, &mut out);
+        }
+        assert!(matches!(&out[0], Ev::Session(s) if s == "ses_1"));
+        assert!(matches!(&out[1], Ev::Text(t, true) if t == "ok"));
+        assert!(matches!(&out[2], Ev::Tool(t, d) if t == "bash ls" && d.contains("$ ls") && d.contains("a.txt")));
+        assert!(matches!(&out[3], Ev::Plan(p) if p == &vec![(2u8, "A".to_string()), (1u8, "B".to_string())]));
+        assert!(matches!(&out[4], Ev::Error(m) if m == "kein Zugriff"));
+        assert_eq!((st.input, st.output, st.cached), (10190, 3, 1792));
+    }
+
+    #[test]
+    fn claude_todo_and_task_tools() {
+        use serde_json::json;
+        let mut tasks = vec![];
+        let p = super::claude_plan(
+            "TodoWrite",
+            &json!({"todos":[{"content":"A","status":"completed","activeForm":"Mache A"},{"content":"B","status":"in_progress","activeForm":"Mache B"},{"content":"C","status":"pending"}]}),
+            &mut tasks,
+        )
+        .unwrap();
+        assert_eq!(p, vec![(2, "A".to_string()), (1, "B".to_string()), (0, "C".to_string())]);
+        // schrittweise Werkzeuge
+        let mut t = vec![];
+        super::claude_plan("TaskCreate", &json!({"subject":"Eins"}), &mut t).unwrap();
+        let p = super::claude_plan("TaskCreate", &json!({"subject":"Zwei"}), &mut t).unwrap();
+        assert_eq!(p, vec![(0, "Eins".to_string()), (0, "Zwei".to_string())]);
+        let p = super::claude_plan("TaskUpdate", &json!({"taskId":"1","status":"in_progress"}), &mut t).unwrap();
+        assert_eq!(p[0].0, 1);
+        let p = super::claude_plan("TaskUpdate", &json!({"taskId":2,"status":"completed"}), &mut t).unwrap();
+        assert_eq!((p[0].0, p[1].0), (1, 2));
+        let p = super::claude_plan("TaskUpdate", &json!({"taskId":"1","status":"deleted"}), &mut t).unwrap();
+        assert_eq!(p.len(), 1);
+        assert!(super::claude_plan("Bash", &json!({"command":"ls"}), &mut t).is_none());
+    }
+
+    #[test]
+    fn codex_todo_list() {
+        use serde_json::json;
+        let p = super::codex_plan(&json!({"type":"todo_list","items":[{"text":"x","completed":true},{"text":"y","completed":false},{"text":"z","completed":false}]})).unwrap();
+        assert_eq!(p.iter().map(|t| t.0).collect::<Vec<_>>(), vec![2, 1, 0]);
+    }
+
     #[test]
     fn placement_plan() {
         let hw = super::Hw { gpu: "x".into(), vram_total: 12288, vram_used: 1000, ram_total: 32000, ram_free: 20000 };

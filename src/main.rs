@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod backend;
+mod guide;
 mod store;
 
 use backend::{Ev, Job, Req};
@@ -107,8 +108,24 @@ struct Local {
     layers: HashMap<String, u32>,
 }
 
+/// Zustand eines Chat-Fensters (das zweite Fenster der geteilten Ansicht liegt in `App::stash`).
+#[derive(Default)]
+struct Pane {
+    cur: u64,
+    input: String,
+    attach: Vec<String>,
+    editing: Option<(u64, usize)>,
+}
+
 struct App {
     d: Data,
+    /// Zustand des gerade NICHT gezeichneten Fensters; `live` sagt, welches Fenster in cur/input/attach/editing steckt
+    stash: Pane,
+    live: usize,
+    /// zuletzt angeklicktes Fenster (dorthin kommt ein in der Seitenleiste gewaehlter Chat)
+    active: usize,
+    /// automatische Weitergaben seit der letzten Nachricht des Nutzers
+    relay_count: u8,
     cur: u64, // selected chat id, 0 = new chat
     input: String,
     jobs: HashMap<u64, Job>,
@@ -124,9 +141,16 @@ struct App {
     confirm_del: Option<String>, // (chat, message index) being edited
     search: String,
     models: Arc<Mutex<Option<Vec<String>>>>,
+    /// Anbieter, dessen Anleitung unter Konten gerade aufgeklappt ist
+    guide_open: Option<Provider>,
+    /// Modelle von Antigravity (Id, Name) und OpenCode (anbieter/modell); leer = unbekannt oder nicht installiert
+    agy_models: Arc<Mutex<Vec<(String, String)>>>,
+    oc_models: Arc<Mutex<Vec<String>>>,
     settings_open: bool,
     tab: usize,
     confirm_clear: bool,
+    rename: Option<(u64, String)>,
+    rename_focus: bool,
     dark: bool, // effective theme (may follow Windows)
     themed: Option<bool>,
     focused: bool,
@@ -161,12 +185,17 @@ impl App {
         cc.egui_ctx.set_fonts(f);
         let d = Data::load();
         let cur = d.chats.first().map_or(0, |c| c.id);
-        let app = App { d, cur, input: String::new(), jobs: HashMap::new(), unread: HashSet::new(), attach: vec![], editing: None, search: String::new(), v_was_down: false, hw: Default::default(), local: Default::default(), pulls: Default::default(), custom: String::new(), local_at: -100.0, confirm_del: None, models: Default::default(), settings_open: false, tab: 0, confirm_clear: false, dark: false, themed: None, focused: false, setup: Default::default(), was_busy: false };
+        let stash = Pane { cur: d.cur2, ..Default::default() };
+        let app = App { d, stash, live: 0, active: 0, relay_count: 0, cur, input: String::new(), jobs: HashMap::new(), unread: HashSet::new(), attach: vec![], editing: None, search: String::new(), v_was_down: false, hw: Default::default(), local: Default::default(), pulls: Default::default(), custom: String::new(), local_at: -100.0, confirm_del: None, models: Default::default(), guide_open: None, agy_models: Default::default(), oc_models: Default::default(), settings_open: false, tab: 0, confirm_clear: false, rename: None, rename_focus: false, dark: false, themed: None, focused: false, setup: Default::default(), was_busy: false };
         let mut app = app;
         // test switch: --tab N opens the settings on page N
         if let Some(t) = std::env::args().skip_while(|a| a != "--tab").nth(1).and_then(|t| t.parse().ok()) {
             app.settings_open = true;
             app.tab = t;
+        }
+        // test switch: --guide N klappt die Anleitung des N-ten Anbieters (Reihenfolge der Anzeige) auf
+        if let Some(n) = std::env::args().skip_while(|a| a != "--guide").nth(1).and_then(|t| t.parse::<usize>().ok()) {
+            app.guide_open = Provider::ALL.get(n).copied();
         }
         app.refresh_models(&cc.egui_ctx);
         backend::check(app.setup.clone(), cc.egui_ctx.clone());
@@ -176,11 +205,22 @@ impl App {
     fn refresh_models(&self, ctx: &egui::Context) {
         let m = self.models.clone();
         let url = self.d.ollama_url.clone();
-        let ctx = ctx.clone();
+        let ctx_ollama = ctx.clone();
         std::thread::spawn(move || {
             backend::ensure_ollama(&url);
             *m.lock().unwrap() = backend::ollama_models(&url);
-            ctx.request_repaint();
+            ctx_ollama.request_repaint();
+        });
+        // Antigravity und OpenCode: Modellliste in eigenen Threads (kann ein paar Sekunden dauern)
+        let (a, ctx2) = (self.agy_models.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            *a.lock().unwrap() = backend::agy_models();
+            ctx2.request_repaint();
+        });
+        let (o, ctx3) = (self.oc_models.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            *o.lock().unwrap() = backend::opencode_models();
+            ctx3.request_repaint();
         });
     }
 
@@ -214,8 +254,39 @@ impl App {
         self.d.chats.iter().position(|c| c.id == self.cur)
     }
 
+    // ---- zwei Fenster: cur/input/attach/editing gehoeren immer zum Fenster `live`, das andere liegt in `stash`
+
+    fn set_live(&mut self, idx: usize) {
+        if self.live != idx {
+            std::mem::swap(&mut self.cur, &mut self.stash.cur);
+            std::mem::swap(&mut self.input, &mut self.stash.input);
+            std::mem::swap(&mut self.attach, &mut self.stash.attach);
+            std::mem::swap(&mut self.editing, &mut self.stash.editing);
+            self.live = idx;
+        }
+    }
+
+    /// Fuehrt `f` im Zustand des Fensters `idx` aus und stellt danach den vorigen Zustand wieder her.
+    fn with_pane<R>(&mut self, idx: usize, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.live;
+        self.set_live(idx);
+        let r = f(self);
+        self.set_live(prev);
+        r
+    }
+
+    /// Chat-Id des Fensters `idx`.
+    fn pane_cur(&self, idx: usize) -> u64 {
+        if self.live == idx { self.cur } else { self.stash.cur }
+    }
+
+    /// Modell fuer neue Chats im gerade aktiven Fenster.
+    fn last_model(&self) -> ModelSel {
+        if self.live == 1 { self.d.last2.clone() } else { self.d.last.clone() }
+    }
+
     fn model(&self) -> ModelSel {
-        self.idx().map_or(self.d.last.clone(), |i| self.d.chats[i].model.clone())
+        self.idx().map_or(self.last_model(), |i| self.d.chats[i].model.clone())
     }
 
     fn dir(&self) -> String {
@@ -230,7 +301,11 @@ impl App {
             }
             c.model = m.clone();
         }
-        self.d.last = m;
+        if self.live == 1 {
+            self.d.last2 = m;
+        } else {
+            self.d.last = m;
+        }
         self.d.save();
     }
 
@@ -251,6 +326,7 @@ impl App {
         if self.jobs.contains_key(&self.cur) {
             return;
         }
+        self.relay_count = 0; // eigene Nachricht: Weitergabe zaehlt von vorn
         // editing an earlier message: drop it and everything after, start a fresh CLI session
         if let Some((cid, at)) = self.editing.take() {
             if let Some(c) = self.d.chats.iter_mut().find(|c| c.id == cid && c.id == self.cur) {
@@ -266,7 +342,7 @@ impl App {
     fn send_text(&mut self, text: String, files: Vec<String>, ctx: &egui::Context) {
         if self.idx().is_none() {
             let id = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
-            self.d.chats.insert(0, Chat { id, model: self.d.last.clone(), dir: self.d.dir.clone(), ..Default::default() });
+            self.d.chats.insert(0, Chat { id, model: self.last_model(), dir: self.d.dir.clone(), ..Default::default() });
             self.cur = id;
         }
         let i = self.idx().unwrap();
@@ -335,6 +411,7 @@ impl App {
     fn poll(&mut self, ctx: &egui::Context) {
         let ids: Vec<u64> = self.jobs.keys().copied().collect();
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let mut finished: Vec<u64> = vec![];
         for cid in ids {
             let evs: Vec<Ev> = self.jobs[&cid].rx.try_iter().collect();
             let Data { chats, usage, .. } = &mut self.d;
@@ -367,6 +444,18 @@ impl App {
                                     m.detail.push_str(&o);
                                 }
                             }
+                            Ev::Plan(items) => {
+                                if items.is_empty() {
+                                    continue;
+                                }
+                                let detail = items.iter().map(|(st, t)| format!("{st}\t{t}")).collect::<Vec<_>>().join("\n");
+                                // Die Liste einer Antwort wird laufend aktualisiert, nicht neu angehaengt
+                                let from = c.msgs.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
+                                match c.msgs[from..].iter_mut().rev().find(|m| m.role == Role::Plan) {
+                                    Some(m) => m.detail = detail,
+                                    None => c.msgs.push(Msg { detail, ..Msg::new(Role::Plan, "") }),
+                                }
+                            }
                             Ev::Error(e) => c.msgs.push(Msg::new(Role::Error, e)),
                             Ev::Session(s) => c.session = Some(s),
                             _ => {}
@@ -376,9 +465,10 @@ impl App {
             }
             if done {
                 self.jobs.remove(&cid);
-                if cid != self.cur || !focused {
+                if (cid != self.cur && cid != self.stash.cur) || !focused {
                     self.unread.insert(cid);
                 }
+                finished.push(cid);
                 if !focused && self.d.notify {
                     let c = self.d.chats.iter().find(|c| c.id == cid);
                     let title = c.map_or(String::new(), |c| c.title.clone());
@@ -389,6 +479,53 @@ impl App {
                 self.d.save();
             }
         }
+        for cid in finished {
+            self.relay_check(cid, ctx);
+        }
+    }
+
+    /// Geteilte Ansicht: gibt die fertige Antwort eines Fensters automatisch an das andere weiter.
+    fn relay_check(&mut self, cid: u64, ctx: &egui::Context) {
+        if !self.d.split || self.d.relay == 0 || self.relay_count >= self.d.relay_rounds {
+            return;
+        }
+        let src = if self.pane_cur(0) == cid {
+            0
+        } else if self.pane_cur(1) == cid {
+            1
+        } else {
+            return;
+        };
+        if self.d.relay == 1 && src != 0 {
+            return; // nur A nach B
+        }
+        let dst = 1 - src;
+        if self.jobs.contains_key(&self.pane_cur(dst)) {
+            return; // das andere Fenster arbeitet noch
+        }
+        let Some(c) = self.d.chats.iter().find(|c| c.id == cid) else { return };
+        if c.msgs.last().is_none_or(|m| m.role == Role::Error) {
+            return;
+        }
+        let from = c.msgs.iter().rposition(|m| m.role == Role::User).unwrap_or(0);
+        let text: String = c.msgs[from..].iter().filter(|m| m.role == Role::Assistant).map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        if text.trim().is_empty() {
+            return;
+        }
+        let msg = format!("{}\n\n{}", self.d.relay_prompt.replace("{modell}", &c.model.label()), text);
+        self.relay_count += 1;
+        self.with_pane(dst, |s| s.send_text(msg, vec![], ctx));
+    }
+
+    /// Schickt einen Text von Hand an das andere Fenster (Knopf unter einer Antwort).
+    fn forward_text(&mut self, ctx: &egui::Context, text: String) {
+        let dst = 1 - self.live;
+        if self.jobs.contains_key(&self.pane_cur(dst)) {
+            return;
+        }
+        let msg = format!("{}\n\n{}", self.d.relay_prompt.replace("{modell}", &self.model().label()), text);
+        self.relay_count = 0;
+        self.with_pane(dst, |s| s.send_text(msg, vec![], ctx));
     }
 
     fn export(&self, id: u64) {
@@ -409,6 +546,13 @@ impl App {
                 Role::Assistant => out += &format!("**{}:**\n\n{}\n\n", c.model.label(), m.text),
                 Role::Tool => out += &format!("> › `{}`\n\n", m.text),
                 Role::Error => out += &format!("> ⚠ {}\n\n", m.text),
+                Role::Plan => {
+                    for l in m.detail.lines() {
+                        let (st, t) = l.split_once('\t').unwrap_or(("0", l));
+                        out += &format!("- [{}] {t}\n", if st == "2" { "x" } else { " " });
+                    }
+                    out += "\n";
+                }
             }
         }
         let _ = std::fs::write(path, out);
@@ -452,15 +596,23 @@ impl App {
             });
             ui.add_space(14.0);
             if row(ui, p, Some(Ico::Plus), "Neuer Chat", false).clicked() {
-                self.cur = 0;
-                self.input.clear();
-                self.editing = None;
+                // in der geteilten Ansicht: im zuletzt angeklickten Fenster (hier ist `live` immer Fenster 0)
+                if self.d.split && self.active == 1 {
+                    self.stash.cur = 0;
+                    self.stash.input.clear();
+                    self.stash.editing = None;
+                } else {
+                    self.cur = 0;
+                    self.input.clear();
+                    self.editing = None;
+                }
             }
             ui.add_space(8.0);
             Frame::new().fill(p.bubble).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, ui.spacing().interact_size.y), Sense::hover());
-                    paint_ico(ui.painter(), ir.center(), 13.0, Ico::Search, p.weak);
+                // feste Zeilenhoehe: Lupe und Text liegen so auf derselben Mittellinie
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 24.0), Layout::left_to_right(Align::Center), |ui| {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 24.0), Sense::hover());
+                    paint_ico(ui.painter(), ir.center() + Vec2::new(0.0, 1.5), 13.0, Ico::Search, p.weak);
                     ui.add_space(2.0);
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.search)
@@ -477,59 +629,134 @@ impl App {
                 });
             });
             ui.add_space(14.0);
-            ui.label(RichText::new("Chats").size(12.0).color(p.weak));
-            ui.add_space(2.0);
             let q = self.search.trim().to_lowercase();
             let (mut pick, mut del, mut exp) = (None, None, None);
+            let (mut start_rename, mut toggle_pin): (Option<u64>, Option<u64>) = (None, None);
+            let mut commit: Option<(u64, String, bool)> = None;
+            let any_pinned = self.d.chats.iter().any(|c| c.pinned);
             egui::ScrollArea::vertical().max_height((ui.available_height() - 80.0).max(50.0)).show(ui, |ui| {
                 let mut shown = 0;
-                for c in &self.d.chats {
-                    let hit = q.is_empty() || c.title.to_lowercase().contains(&q) || c.msgs.iter().any(|m| m.text.to_lowercase().contains(&q));
-                    if !hit {
+                // Zuerst die angehefteten Chats, dann alle anderen
+                for pinned_group in [true, false] {
+                    if pinned_group && !any_pinned {
                         continue;
                     }
-                    shown += 1;
-                    let r = row(ui, p, None, &backend::trunc(&c.title, 24), c.id == self.cur);
-                    // status dot: running (pulsing) or finished but not yet seen
-                    let dot = r.rect.right_center() - Vec2::new(40.0, 0.0);
-                    if self.jobs.contains_key(&c.id) {
-                        let t = ui.input(|i| i.time) as f32;
-                        let a = 0.45 + 0.55 * (t * 4.0).sin().abs();
-                        ui.painter().circle_filled(dot, 4.0, ACCENT.gamma_multiply(a));
-                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-                    } else if self.unread.contains(&c.id) {
-                        ui.painter().circle_filled(dot, 4.0, ACCENT);
+                    if !pinned_group && any_pinned {
+                        ui.add_space(10.0);
                     }
-                    // hover shows a delete "x" on the right
-                    let x = egui::Rect::from_center_size(r.rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(22.0));
-                    let over_x = r.hover_pos().is_some_and(|pos| x.contains(pos));
-                    if r.hovered() {
-                        if over_x {
-                            ui.painter().rect_filled(x, 6.0, p.border);
+                    ui.label(RichText::new(if pinned_group { "Angeheftet" } else { "Chats" }).size(12.0).color(p.weak));
+                    ui.add_space(2.0);
+                    for c in self.d.chats.iter().filter(|c| c.pinned == pinned_group) {
+                        let hit = q.is_empty() || c.title.to_lowercase().contains(&q) || c.msgs.iter().any(|m| m.text.to_lowercase().contains(&q));
+                        if !hit {
+                            continue;
                         }
-                        paint_ico(ui.painter(), x.center(), 10.0, Ico::Close, if over_x { p.text } else { p.weak });
+                        shown += 1;
+                        // Umbenennen: Eingabefeld an der Stelle des Eintrags
+                        if let Some((rid, buf)) = self.rename.as_mut().filter(|(rid, _)| *rid == c.id) {
+                            let r = Frame::new()
+                                .fill(p.bubble)
+                                .stroke(Stroke::new(1.0_f32, p.weak))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| ui.add(egui::TextEdit::singleline(buf).frame(false).desired_width(ui.available_width())))
+                                .inner;
+                            if self.rename_focus {
+                                r.request_focus();
+                                self.rename_focus = false;
+                            }
+                            if r.lost_focus() {
+                                let esc = ui.input(|i| i.key_pressed(Key::Escape));
+                                commit = Some((*rid, buf.clone(), esc));
+                            }
+                            continue;
+                        }
+                        let r = row(ui, p, None, &backend::trunc(&c.title, 24), c.id == self.cur || (self.d.split && c.id == self.stash.cur));
+                        // status dot: running (pulsing) or finished but not yet seen
+                        let dot = r.rect.right_center() - Vec2::new(40.0, 0.0);
+                        if self.jobs.contains_key(&c.id) {
+                            let t = ui.input(|i| i.time) as f32;
+                            let a = 0.45 + 0.55 * (t * 4.0).sin().abs();
+                            ui.painter().circle_filled(dot, 4.0, ACCENT.gamma_multiply(a));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                        } else if self.unread.contains(&c.id) {
+                            ui.painter().circle_filled(dot, 4.0, ACCENT);
+                        }
+                        // hover shows a delete "x" on the right
+                        let x = egui::Rect::from_center_size(r.rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(22.0));
+                        let over_x = r.hover_pos().is_some_and(|pos| x.contains(pos));
+                        if r.hovered() {
+                            if over_x {
+                                ui.painter().rect_filled(x, 6.0, p.border);
+                            }
+                            paint_ico(ui.painter(), x.center(), 10.0, Ico::Close, if over_x { p.text } else { p.weak });
+                        }
+                        if r.double_clicked() && !over_x {
+                            start_rename = Some(c.id);
+                        } else if r.clicked() {
+                            if over_x { del = Some(c.id) } else { pick = Some(c.id) }
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button("Umbenennen").clicked() {
+                                start_rename = Some(c.id);
+                                ui.close();
+                            }
+                            if ui.button(if c.pinned { "Lösen" } else { "Anheften" }).clicked() {
+                                toggle_pin = Some(c.id);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Als Markdown exportieren …").clicked() {
+                                exp = Some(c.id);
+                                ui.close();
+                            }
+                            if ui.button("Löschen").clicked() {
+                                del = Some(c.id);
+                                ui.close();
+                            }
+                        });
                     }
-                    if r.clicked() {
-                        if over_x { del = Some(c.id) } else { pick = Some(c.id) }
-                    }
-                    r.context_menu(|ui| {
-                        if ui.button("Als Markdown exportieren …").clicked() {
-                            exp = Some(c.id);
-                            ui.close();
-                        }
-                        if ui.button("Löschen").clicked() {
-                            del = Some(c.id);
-                            ui.close();
-                        }
-                    });
                 }
                 if shown == 0 && !q.is_empty() {
                     ui.label(RichText::new("Keine Treffer").small().color(p.weak));
                 }
             });
+            if let Some(id) = start_rename {
+                if let Some(c) = self.d.chats.iter().find(|c| c.id == id) {
+                    self.rename = Some((id, c.title.clone()));
+                    self.rename_focus = true;
+                }
+            }
+            if let Some((id, text, cancel)) = commit {
+                self.rename = None;
+                let t = text.trim();
+                if !cancel && !t.is_empty() {
+                    if let Some(c) = self.d.chats.iter_mut().find(|c| c.id == id) {
+                        c.title = backend::trunc(t, 60);
+                        self.d.save();
+                    }
+                }
+            }
+            if let Some(id) = toggle_pin {
+                if let Some(c) = self.d.chats.iter_mut().find(|c| c.id == id) {
+                    c.pinned = !c.pinned;
+                    self.d.save();
+                }
+            }
             if let Some(id) = pick {
-                self.cur = id;
-                self.editing = None;
+                if self.d.split && self.active == 1 {
+                    if self.cur == id {
+                        self.cur = 0; // derselbe Chat nicht in beiden Fenstern
+                    }
+                    self.stash.cur = id;
+                    self.stash.editing = None;
+                } else {
+                    if self.d.split && self.stash.cur == id {
+                        self.stash.cur = 0;
+                    }
+                    self.cur = id;
+                    self.editing = None;
+                }
             }
             if let Some(id) = exp {
                 self.export(id);
@@ -540,19 +767,28 @@ impl App {
                 if self.cur == id {
                     self.cur = 0;
                 }
+                if self.stash.cur == id {
+                    self.stash.cur = 0;
+                }
                 self.d.save();
             }
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                 if row(ui, p, Some(Ico::Settings), "Einstellungen", false).clicked() {
                     self.settings_open = true;
                 }
+                if row(ui, p, Some(Ico::Split), if self.d.split { "Geteilte Ansicht: an" } else { "Geteilte Ansicht" }, self.d.split).clicked() {
+                    self.d.split = !self.d.split;
+                    self.active = 0;
+                    self.d.save();
+                }
             });
         });
     }
 
-    fn composer(&mut self, ctx: &egui::Context, p: Pal) {
+    fn composer(&mut self, parent: &mut egui::Ui, p: Pal) {
         let frame = Frame::new().fill(p.bg).inner_margin(Margin { left: 0, right: 0, top: 6, bottom: 18 });
-        egui::TopBottomPanel::bottom("composer").frame(frame).show_separator_line(false).show(ctx, |ui| {
+        let panel_id = parent.id().with("composer");
+        egui::TopBottomPanel::bottom(panel_id).frame(frame).show_separator_line(false).show_inside(parent, |ui| {
             let (mut do_send, mut do_stop, mut do_paste) = (false, false, false);
             column(ui, WIDTH, |ui| {
                 if self.editing.is_some_and(|(c, _)| c == self.cur) {
@@ -565,7 +801,8 @@ impl App {
                     });
                     ui.add_space(4.0);
                 }
-                Frame::new()
+                let limit = self.limit_info(p);
+                let comp = Frame::new()
                     .fill(p.input)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(20)
@@ -585,7 +822,7 @@ impl App {
                             }
                             ui.add_space(6.0);
                         }
-                        let id = Id::new("input");
+                        let id = ui.id().with("input");
                         if !self.focused {
                             ui.memory_mut(|m| m.request_focus(id));
                             self.focused = true;
@@ -614,7 +851,8 @@ impl App {
                             );
                         });
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        // feste Zeilenhoehe 30: Plus, Modellwahl, Auto, Ordner und Senden teilen eine Mittellinie
+                        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             ui.add_space(-8.0);
                             if icon_btn(ui, p, Ico::Plus, 30.0, "Dateien anhängen (auch per Drag & Drop oder Strg+V)").clicked() {
@@ -641,9 +879,29 @@ impl App {
                                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     if running { do_stop = true } else { do_send = true }
                                 }
+                                // Kreis-Anzeige links neben dem Senden-Knopf
+                                if let (Some((frac, col, text)), 1) = (&limit, self.d.limit_view) {
+                                    ui.add_space(4.0);
+                                    let (rr, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                    paint_limit_ring(ui.painter(), rr.center(), 8.5, *frac, *col, p.border);
+                                    resp.on_hover_text(text.clone());
+                                }
                             });
                         });
                     });
+                // Rand um die ganze Chatbox: je mehr Limit genutzt, desto weiter reicht die Linie
+                if let (Some((frac, col, text)), 0) = (&limit, self.d.limit_view) {
+                    let rc = comp.response.rect;
+                    paint_limit_border(ui.painter(), rc, 20.0, *frac, *col);
+                    let w = 7.0;
+                    let bands = [
+                        egui::Rect::from_min_max(rc.min, egui::pos2(rc.max.x, rc.min.y + w)),
+                        egui::Rect::from_min_max(egui::pos2(rc.min.x, rc.max.y - w), rc.max),
+                    ];
+                    for (i, b) in bands.into_iter().enumerate() {
+                        ui.interact(b, ui.id().with(("limit-band", i)), Sense::hover()).on_hover_text(text.clone());
+                    }
+                }
             });
             if do_paste {
                 self.paste_clipboard();
@@ -657,21 +915,125 @@ impl App {
         });
     }
 
+    /// (Anteil 0..1, Farbe, Hinweistext) des Limits fuer den aktuellen Anbieter. Ollama hat keine Limits.
+    fn limit_info(&self, p: Pal) -> Option<(f32, Color32, String)> {
+        let prov = self.model().p;
+        // Ollama und OpenCode haben hier kein Limit (Verbrauch haengt vom gewaehlten Anbieter ab)
+        if matches!(prov, Provider::Ollama | Provider::OpenCode) || self.d.limit_view > 1 {
+            return None;
+        }
+        let book = &self.d.usage[prov as usize];
+        let mut best: Option<(f32, String)> = None;
+        for (i, name) in [backend::LIMIT_5H, backend::LIMIT_WEEK].into_iter().enumerate() {
+            if (self.d.limit_which == 1 && i != 0) || (self.d.limit_which == 2 && i != 1) {
+                continue;
+            }
+            let Some(l) = book.limits.iter().find(|l| l.label == name) else { continue };
+            let Some(x) = limit_pct(l) else { continue };
+            let mut t = format!("{name}: {x:.0} % genutzt");
+            if let Some(r) = l.reset.filter(|r| *r > now()) {
+                t += &format!(" · Reset in {}", until(r));
+            }
+            if best.as_ref().is_none_or(|(b, _)| x > *b) {
+                best = Some((x, t));
+            }
+        }
+        let (x, text) = best?;
+        let base = self.d.limit_color.map_or(p.text, |c| Color32::from_rgb(c[0], c[1], c[2]));
+        let col = if self.d.limit_red && x >= 90.0 { p.err } else { base };
+        Some(((x / 100.0).clamp(0.0, 1.0), col, text))
+    }
+
+    /// Ein Chat-Fenster: Kopfzeile (nur geteilt), Eingabe unten, Nachrichten darueber.
+    fn pane_ui(&mut self, ui: &mut egui::Ui, p: Pal, idx: usize) {
+        let rect = ui.max_rect();
+        if ui.input(|i| i.pointer.primary_pressed()) && ui.rect_contains_pointer(rect) {
+            self.active = idx;
+        }
+        ui.push_id(("pane", idx), |ui| {
+            if self.d.split {
+                self.pane_header(ui, p, idx);
+            }
+            self.composer(ui, p);
+            self.messages(ui, p);
+        });
+    }
+
+    /// Kopfzeile eines Fensters der geteilten Ansicht: Abzeichen A/B und Chat-Titel.
+    fn pane_header(&mut self, parent: &mut egui::Ui, p: Pal, idx: usize) {
+        let id = parent.id().with("pane_head");
+        let frame = Frame::new().fill(p.bg).inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 2 });
+        egui::TopBottomPanel::top(id).frame(frame).show_separator_line(false).show_inside(parent, |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 24.0), Layout::left_to_right(Align::Center), |ui| {
+                let act = self.active == idx;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                ui.painter().rect_filled(rect, 6.0, if act { p.text } else { p.bubble });
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, if idx == 0 { "A" } else { "B" }, FontId::proportional(12.0), if act { p.bg } else { p.weak });
+                ui.add_space(6.0);
+                let title = self.idx().map(|i| self.d.chats[i].title.clone()).filter(|t| !t.is_empty()).unwrap_or_else(|| "Neuer Chat".into());
+                ui.add(egui::Label::new(RichText::new(backend::trunc(&title, 30)).size(13.0).color(if act { p.text } else { p.weak })).truncate());
+                if self.jobs.contains_key(&self.cur) {
+                    ui.add_space(4.0);
+                    ui.add(egui::Spinner::new().size(12.0).color(p.weak));
+                }
+            });
+        });
+    }
+
+    /// Leiste ueber den beiden Fenstern: Weitergabe zwischen den Modellen und Beenden.
+    fn split_header(&mut self, ui: &mut egui::Ui, p: Pal) {
+        let running = self.jobs.contains_key(&self.pane_cur(0)) || self.jobs.contains_key(&self.pane_cur(1));
+        Frame::new().fill(p.side).inner_margin(Margin::symmetric(16, 6)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new("Weitergabe").size(13.0).color(p.weak))
+                    .on_hover_text("Gibt die fertige Antwort eines Fensters automatisch an das andere weiter, damit zwei Modelle zusammenarbeiten. Von Hand geht es mit dem Pfeil unter einer Antwort.");
+                ui.add_space(4.0);
+                if let Some(i) = seg(ui, p, &["Aus", "A → B", "A ↔ B"], self.d.relay.min(2) as usize) {
+                    self.d.relay = i as u8;
+                    self.d.save();
+                }
+                if self.d.relay != 0 {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("Runden").size(13.0).color(p.weak)).on_hover_text("So oft wird eine Antwort höchstens automatisch weitergegeben, bevor wieder du dran bist.");
+                    let opts = [1u8, 2, 3, 5];
+                    let sel = opts.iter().position(|o| *o == self.d.relay_rounds).unwrap_or(1);
+                    if let Some(i) = seg(ui, p, &["1", "2", "3", "5"], sel) {
+                        self.d.relay_rounds = opts[i];
+                        self.d.save();
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_btn(ui, p, Ico::Close, 28.0, "Geteilte Ansicht beenden").clicked() {
+                        self.d.split = false;
+                        self.d.save();
+                    }
+                    if self.d.relay != 0 && self.relay_count > 0 {
+                        if running && ghost(ui, p, Some(Ico::Stop), "Weitergabe stoppen", p.weak, false).clicked() {
+                            self.relay_count = self.d.relay_rounds;
+                        }
+                        ui.label(RichText::new(format!("Weitergabe {} von {}", self.relay_count.min(self.d.relay_rounds), self.d.relay_rounds)).size(12.0).color(p.weak));
+                    }
+                });
+            });
+        });
+    }
+
     fn model_picker(&mut self, ui: &mut egui::Ui, p: Pal) {
         let cur = self.model();
         let mut pick = None;
         let opt = |ui: &mut egui::Ui, pick: &mut Option<ModelSel>, m: ModelSel, label: &str| {
             if ui.selectable_label(cur == m, label).clicked() {
                 *pick = Some(m);
+                ui.close();
             }
         };
-        let weak = p.weak;
-        egui::ComboBox::from_id_salt("model")
-            .selected_text(RichText::new(cur.label()).size(13.0).color(p.text))
-            .icon(move |ui, rect, _, _| paint_ico(ui.painter(), rect.center(), 10.0, Ico::Chevron, weak))
-            .height(420.0)
-            .show_ui(ui, |ui| {
-                ui.set_min_width(200.0);
+        // eigener Knopf (30 px hoch wie Auto und Ordner) statt ComboBox: eine ComboBox ist hoeher und
+        // verschiebt sonst die Mittellinie der ganzen Zeile
+        let r = ghost(ui, p, None, &cur.label(), p.text, true);
+        egui::Popup::menu(&r).show(|ui| {
+            ui.set_min_width(220.0);
+            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                 ui.label(RichText::new("Claude Code").small().color(p.weak));
                 for (m, l) in CLAUDE_MODELS {
                     opt(ui, &mut pick, ModelSel { p: Provider::Claude, m: m.into() }, l);
@@ -679,6 +1041,19 @@ impl App {
                 ui.separator();
                 ui.label(RichText::new("Codex").small().color(p.weak));
                 opt(ui, &mut pick, ModelSel { p: Provider::Codex, m: String::new() }, "Standard");
+                ui.separator();
+                ui.label(RichText::new("Antigravity").small().color(p.weak));
+                opt(ui, &mut pick, ModelSel { p: Provider::Agy, m: String::new() }, "Standard");
+                for (id, name) in self.agy_models.lock().unwrap().clone() {
+                    opt(ui, &mut pick, ModelSel { p: Provider::Agy, m: id }, &name);
+                }
+                ui.separator();
+                ui.label(RichText::new("OpenCode").small().color(p.weak));
+                opt(ui, &mut pick, ModelSel { p: Provider::OpenCode, m: String::new() }, "Standard");
+                for m in self.oc_models.lock().unwrap().clone() {
+                    let label = m.replacen('/', " · ", 1);
+                    opt(ui, &mut pick, ModelSel { p: Provider::OpenCode, m }, &label);
+                }
                 ui.separator();
                 ui.label(RichText::new("Ollama (lokal)").small().color(p.weak));
                 match self.models.lock().unwrap().clone() {
@@ -702,9 +1077,11 @@ impl App {
                     if ghost(ui, p, None, "Modelle verwalten", p.weak, false).clicked() {
                         self.settings_open = true;
                         self.tab = 3;
+                        ui.close();
                     }
                 });
             });
+        });
         if let Some(m) = pick {
             self.set_model(m);
         }
@@ -715,10 +1092,14 @@ impl App {
         let tip = match (self.model().p, on) {
             (Provider::Claude, true) => "Auto an: Claude bearbeitet Dateien und führt Befehle ohne Rückfrage aus.",
             (Provider::Claude, false) => "Auto aus: Aktionen, die eine Freigabe brauchen, werden abgelehnt.",
-            (Provider::Codex, true) => "Auto an: --full-auto (Sandbox, Arbeitsordner beschreibbar).",
+            (Provider::Codex, true) => "Auto an: Codex darf im Arbeitsordner Dateien ändern (Sandbox workspace-write).",
             (Provider::Codex, false) => "Auto aus: nur lesen (read-only Sandbox).",
             (Provider::Ollama, true) => "Auto an: das lokale Modell darf PowerShell-Befehle im Arbeitsordner ausführen.",
             (Provider::Ollama, false) => "Auto aus: reiner Chat.",
+            (Provider::Agy, true) => "Auto an: Antigravity darf im Arbeitsordner Dateien ändern und sichere Befehle ausführen.",
+            (Provider::Agy, false) => "Auto aus: Antigravity plant und liest nur (Modus plan).",
+            (Provider::OpenCode, true) => "Auto an: OpenCode genehmigt Aktionen selbst (--auto), auch Befehle und Dateiänderungen.",
+            (Provider::OpenCode, false) => "Auto aus: Aktionen, die eine Freigabe brauchen, werden abgelehnt.",
         };
         let font = FontId::proportional(13.0);
         let g = ui.painter().layout_no_wrap("Auto".into(), font, p.text);
@@ -740,12 +1121,14 @@ impl App {
         }
     }
 
-    fn messages(&mut self, ctx: &egui::Context, p: Pal) {
-        egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| {
-            // drag & drop: overlay while hovering, attach on drop
+    fn messages(&mut self, parent: &mut egui::Ui, p: Pal) {
+        egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show_inside(parent, |ui| {
+            // drag & drop: overlay while hovering, attach on drop (nur im Fenster unter dem Mauszeiger)
+            let over = ui.rect_contains_pointer(ui.max_rect());
             let (hovering, dropped) = ui.input(|i| {
-                (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
+                (!i.raw.hovered_files.is_empty() && over, i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
             });
+            let dropped = if over || !self.d.split { dropped } else { vec![] };
             if !dropped.is_empty() {
                 self.add_files(dropped.into_iter().map(|p| p.to_string_lossy().into_owned()));
             }
@@ -759,6 +1142,7 @@ impl App {
                 self.unread.remove(&self.cur);
             }
             let running = self.jobs.contains_key(&self.cur);
+            let split = self.d.split;
             let chat = self.d.chats.iter().find(|c| c.id == self.cur).filter(|c| !c.msgs.is_empty());
             let Some(c) = chat else {
                 ui.vertical_centered(|ui| {
@@ -788,7 +1172,7 @@ impl App {
                             continue;
                         }
                         let can_regen = !running && last_ai == Some(i) && last_user.is_some_and(|u| u < i);
-                        if let Some(a) = msg(ui, p, m, i, !running, can_regen) {
+                        if let Some(a) = msg(ui, p, m, i, !running, can_regen, split) {
                             act = Some(a);
                         }
                         ui.add_space(14.0);
@@ -800,6 +1184,7 @@ impl App {
                 ui.add_space(20.0);
             });
             match act {
+                Some(Action::Forward(t)) => self.forward_text(ui.ctx(), t),
                 Some(Action::Copy(t)) => ui.ctx().copy_text(t),
                 Some(Action::Regen) => self.regenerate(ui.ctx()),
                 Some(Action::Edit(i)) => {
@@ -884,6 +1269,11 @@ impl App {
         if refresh {
             self.refresh_models(ui.ctx());
         }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Geteilte Ansicht").size(15.0).strong());
+        ui.label(RichText::new("Text vor der weitergegebenen Antwort. {modell} wird durch den Namen des Modells ersetzt.").size(12.0).color(p.weak));
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::multiline(&mut self.d.relay_prompt).desired_rows(3).desired_width(f32::INFINITY));
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
@@ -926,6 +1316,48 @@ impl App {
                 self.d.zoom = SIZES[i];
             }
         });
+        ui.add_space(4.0);
+        ui.label(RichText::new("Limit-Anzeige").size(15.0).strong());
+        ui.add_space(8.0);
+        item(ui, p, "Darstellung", "Rand: eine Linie um die Chatbox, die sich mit dem Verbrauch füllt. Kreis: kleiner Ring neben dem Senden-Knopf.", |ui| {
+            if let Some(i) = seg(ui, p, &["Rand", "Kreis", "Aus"], self.d.limit_view.min(2) as usize) {
+                self.d.limit_view = i as u8;
+            }
+        });
+        item(ui, p, "Welches Limit", "Gilt für Claude Code und Codex. Lokale Modelle haben keine Limits.", |ui| {
+            if let Some(i) = seg(ui, p, &["Höchstes", "5 Stunden", "Woche"], self.d.limit_which.min(2) as usize) {
+                self.d.limit_which = i as u8;
+            }
+        });
+        item(ui, p, "Farbe", "Wähle eine Farbe oder „Auto“ für die Textfarbe des Designs.", |ui| {
+            let mut custom = self.d.limit_color.unwrap_or([63, 166, 107]);
+            // von rechts nach links: eigene Farbe, dann die Vorlagen, ganz links "Auto"
+            let r = egui::color_picker::color_edit_button_srgb(ui, &mut custom);
+            if r.changed() {
+                self.d.limit_color = Some(custom);
+            }
+            for c in [[240, 150, 50], [229, 83, 75], [150, 110, 230], [74, 144, 226], [63, 166, 107]].iter().rev() {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                ui.painter().circle_filled(rect.center(), 8.0, Color32::from_rgb(c[0], c[1], c[2]));
+                if self.d.limit_color == Some(*c) {
+                    ui.painter().circle_stroke(rect.center(), 10.5, Stroke::new(1.5_f32, p.text));
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.d.limit_color = Some(*c);
+                }
+            }
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(40.0, 22.0), Sense::click());
+            let on = self.d.limit_color.is_none();
+            ui.painter().rect_filled(rect, 11.0, if on { p.text } else { p.bubble });
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Auto", FontId::proportional(12.0), if on { p.bg } else { p.weak });
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                self.d.limit_color = None;
+            }
+        });
+        item(ui, p, "Ab 90 % rot", "Die Anzeige wird rot, wenn das Limit fast erreicht ist.", |ui| {
+            switch(ui, p, &mut self.d.limit_red);
+        });
+        ui.add_space(4.0);
         item(ui, p, "Arbeitsschritte anzeigen", "Zeigt Befehle und Dateiänderungen der Modelle im Chat.", |ui| {
             switch(ui, p, &mut self.d.show_tools);
         });
@@ -948,20 +1380,29 @@ impl App {
                 (Provider::Ollama, _) => "Installiert. Modelle: ollama pull <name>",
                 (Provider::Claude, _) => "Installiert. Anmeldung mit Pro/Max, im Terminal /login eingeben.",
                 (Provider::Codex, _) => "Installiert. Anmeldung mit ChatGPT Plus/Pro.",
+                (Provider::Agy, _) => "Installiert. Anmeldung mit deinem Google-Konto.",
+                (Provider::OpenCode, _) => "Installiert. Anmeldung beim Anbieter deiner Wahl; die kostenlosen Modelle gehen ohne Anmeldung.",
             };
+            let open = self.guide_open == Some(prov);
             item(ui, p, prov.name(), desc, |ui| {
                 if busy == Some(prov) {
                     ui.add(egui::Spinner::new().size(14.0).color(p.weak));
                 } else if have[prov as usize] == Some(false) {
-                    if ui.add_enabled(busy.is_none(), egui::Button::new("Installieren")).clicked() {
+                    if prov != Provider::Agy && ui.add_enabled(busy.is_none(), egui::Button::new("Installieren")).clicked() {
                         install = vec![prov];
                     }
                 } else if prov != Provider::Ollama && ui.button("Anmelden").clicked() {
                     backend::login(prov);
                 }
+                if ghost(ui, p, Some(if open { Ico::Chevron } else { Ico::ChevronRight }), "Anleitung", if open { p.text } else { p.weak }, false).clicked() {
+                    self.guide_open = if open { None } else { Some(prov) };
+                }
             });
+            if open {
+                guide_card(ui, p, prov, have[prov as usize]);
+            }
         }
-        let missing: Vec<Provider> = Provider::ALL.into_iter().filter(|p| have[*p as usize] == Some(false)).collect();
+        let missing: Vec<Provider> = Provider::ALL.into_iter().filter(|p| have[*p as usize] == Some(false) && *p != Provider::Agy).collect();
         if missing.len() > 1 && busy.is_none() {
             let b = egui::Button::new(RichText::new("Alles Fehlende installieren").color(p.bg)).fill(p.text).corner_radius(10);
             if ui.add(b).clicked() {
@@ -1069,6 +1510,7 @@ impl App {
                     Some(_) => 3,
                 };
                 ui.horizontal(|ui| {
+                    ui.set_min_height(32.0); // Beschriftung und Schalter auf einer Mittellinie
                     ui.label(RichText::new("Verteilung").size(13.0));
                     if let Some(i) = seg(ui, p, &["Auto", "Alles GPU", "Nur CPU", "Manuell"], sel) {
                         let v = match i {
@@ -1255,8 +1697,12 @@ impl App {
             }
             if prov == Provider::Ollama {
                 ui.label(RichText::new("Läuft lokal – keine Limits.").small().color(p.weak));
+            } else if prov == Provider::OpenCode {
+                ui.label(RichText::new("Keine Limits hier – der Verbrauch hängt vom gewählten Anbieter ab.").small().color(p.weak));
             } else {
-                for name in [backend::LIMIT_5H, backend::LIMIT_WEEK] {
+                // Antigravity meldet nur ein Wochenlimit
+                let names: &[&str] = if prov == Provider::Agy { &[backend::LIMIT_WEEK] } else { &[backend::LIMIT_5H, backend::LIMIT_WEEK] };
+                for name in names.iter().copied() {
                     let empty = Limit { label: name.into(), ..Default::default() };
                     bar(ui, p, b.limits.iter().find(|l| l.label == name).unwrap_or(&empty));
                 }
@@ -1264,10 +1710,83 @@ impl App {
             ui.add_space(14.0);
         }
         if ui.button("Statistik zurücksetzen").clicked() {
-            self.d.usage = Default::default();
+            self.d.usage = vec![Book::default(); Provider::ALL.len()];
             self.d.save();
         }
     }
+}
+
+/// Aufgeklappte Anleitung eines Anbieters: kurze Einfuehrung, nummerierte Schritte mit kopierbaren Befehlen.
+fn guide_card(ui: &mut egui::Ui, p: Pal, prov: Provider, have: Option<bool>) {
+    let g = guide::guide(prov);
+    let any_cmd = g.steps.iter().any(|s| s.cmd.is_some());
+    Frame::new().fill(p.bubble).corner_radius(10).inner_margin(Margin::same(14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let (txt, col) = match have {
+            Some(true) => ("Auf diesem PC gefunden", p.text),
+            Some(false) => ("Auf diesem PC noch nicht gefunden", p.weak),
+            None => ("Wird geprüft …", p.weak),
+        };
+        ui.horizontal(|ui| {
+            ui.set_min_height(20.0);
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            if have == Some(true) {
+                paint_ico(ui.painter(), r.center(), 12.0, Ico::Check, col);
+            } else {
+                ui.painter().circle_stroke(r.center(), 5.0, Stroke::new(1.5_f32, col));
+            }
+            ui.label(RichText::new(txt).size(12.5).color(col));
+        });
+        ui.add(egui::Label::new(RichText::new(g.intro).size(13.5)).wrap());
+        if any_cmd {
+            ui.add(egui::Label::new(RichText::new(guide::OPEN_TERMINAL).size(12.0).color(p.weak)).wrap());
+        }
+        for (i, st) in g.steps.iter().enumerate() {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 10.0, p.border);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(12.0), p.text);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.add(egui::Label::new(RichText::new(st.text).size(13.5)).wrap());
+                    if let Some(cmd) = st.cmd {
+                        command_box(ui, p, cmd);
+                    }
+                });
+            });
+        }
+        if let Some(n) = g.note {
+            ui.add(egui::Label::new(RichText::new(n).size(12.0).color(p.weak)).wrap());
+        }
+        ui.add_space(2.0);
+        if ui.button(g.url_label).clicked() {
+            open_path(g.url);
+        }
+    });
+    ui.add_space(14.0);
+}
+
+/// Befehl in einem Kasten mit "Kopieren"-Knopf.
+fn command_box(ui: &mut egui::Ui, p: Pal, cmd: &str) {
+    Frame::new().fill(p.input).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(8).inner_margin(Margin { left: 10, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(cmd).monospace().size(12.5)).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let id = ui.id().with(("copied", cmd));
+                let now = ui.input(|i| i.time);
+                let done = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < 1.5);
+                let label = if done { "Kopiert" } else { "Kopieren" };
+                if ghost_h(ui, p, Some(if done { Ico::Check } else { Ico::Copy }), label, p.weak, false, 24.0).clicked() {
+                    ui.ctx().copy_text(cmd.to_string());
+                    ui.ctx().data_mut(|d| d.insert_temp(id, now));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
+                }
+            });
+        });
+    });
 }
 
 fn card(ui: &mut egui::Ui, p: Pal, f: impl FnOnce(&mut egui::Ui)) {
@@ -1378,6 +1897,8 @@ fn switch(ui: &mut egui::Ui, p: Pal, on: &mut bool) -> bool {
 fn seg(ui: &mut egui::Ui, p: Pal, opts: &[&str], sel: usize) -> Option<usize> {
     let mut out = None;
     Frame::new().fill(p.bubble).corner_radius(10).inner_margin(Margin::same(3)).show(ui, |ui| {
+        // Hoehe begrenzen, sonst wird der Schalter bei langen Beschreibungen in die Hoehe gezogen
+        ui.set_max_height(26.0);
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (i, o) in opts.iter().enumerate() {
@@ -1415,9 +1936,24 @@ impl eframe::App for App {
         }
         self.was_busy = busy;
         let p = pal(self.dark);
+        self.set_live(0);
         self.sidebar(ctx, p);
-        self.composer(ctx, p);
-        self.messages(ctx, p);
+        self.d.cur2 = self.pane_cur(1);
+        if self.d.split {
+            egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| {
+                self.split_header(ui, p);
+                let rect = ui.available_rect_before_wrap();
+                ui.columns(2, |cols| {
+                    for i in 0..2 {
+                        self.with_pane(i, |s| s.pane_ui(&mut cols[i], p, i));
+                    }
+                });
+                ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, p.border));
+            });
+        } else {
+            egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| self.pane_ui(ui, p, 0));
+        }
+        self.set_live(0);
         if self.settings_open {
             self.settings(ctx, p);
         }
@@ -1481,6 +2017,8 @@ enum Ico {
     Chevron,
     ChevronRight,
     Check,
+    Forward,
+    Split,
 }
 
 /// Zeichnet ein Icon mittig in `c`, `s` = Kantenlaenge.
@@ -1544,6 +2082,14 @@ fn paint_ico(pa: &egui::Painter, c: egui::Pos2, s: f32, ico: Ico, col: Color32) 
         Ico::Chevron => line(&[pt(-0.45, -0.2), pt(0.0, 0.25), pt(0.45, -0.2)]),
         Ico::ChevronRight => line(&[pt(-0.2, -0.45), pt(0.25, 0.0), pt(-0.2, 0.45)]),
         Ico::Check => line(&[pt(-0.6, 0.0), pt(-0.15, 0.45), pt(0.6, -0.45)]),
+        Ico::Forward => {
+            line(&[pt(-0.7, 0.0), pt(0.65, 0.0)]);
+            line(&[pt(0.15, -0.5), pt(0.65, 0.0), pt(0.15, 0.5)]);
+        }
+        Ico::Split => {
+            pa.rect_stroke(egui::Rect::from_min_max(pt(-0.8, -0.65), pt(0.8, 0.65)), 2.5, st, egui::StrokeKind::Middle);
+            line(&[pt(0.0, -0.65), pt(0.0, 0.65)]);
+        }
     }
 }
 
@@ -1560,10 +2106,15 @@ fn icon_btn(ui: &mut egui::Ui, p: Pal, ico: Ico, size: f32, tip: &str) -> egui::
 
 /// Text-Knopf ohne Rahmen, optional mit Icon davor und Chevron dahinter.
 fn ghost(ui: &mut egui::Ui, p: Pal, ico: Option<Ico>, text: &str, col: Color32, chevron: bool) -> egui::Response {
+    ghost_h(ui, p, ico, text, col, chevron, 30.0)
+}
+
+/// Wie `ghost`, aber mit waehlbarer Hoehe (z. B. kompakt in Kopfzeilen).
+fn ghost_h(ui: &mut egui::Ui, p: Pal, ico: Option<Ico>, text: &str, col: Color32, chevron: bool, h: f32) -> egui::Response {
     let font = FontId::proportional(13.0);
     let g = ui.painter().layout_no_wrap(text.to_string(), font, col);
     let w = 20.0 + g.size().x + if ico.is_some() { 20.0 } else { 0.0 } + if chevron { 16.0 } else { 0.0 };
-    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let hov = r.hovered();
     if hov {
         ui.painter().rect_filled(rect, 8.0, p.bubble);
@@ -1597,13 +2148,14 @@ fn row(ui: &mut egui::Ui, p: Pal, ico: Option<Ico>, text: &str, sel: bool) -> eg
 }
 
 enum Action {
+    Forward(String),
     Copy(String),
     Regen,
     Edit(usize),
     Open(String),
 }
 
-fn msg(ui: &mut egui::Ui, p: Pal, m: &Msg, i: usize, can_edit: bool, can_regen: bool) -> Option<Action> {
+fn msg(ui: &mut egui::Ui, p: Pal, m: &Msg, i: usize, can_edit: bool, can_regen: bool, can_fwd: bool) -> Option<Action> {
     let mut act = None;
     match m.role {
         Role::User => {
@@ -1653,20 +2205,95 @@ fn msg(ui: &mut egui::Ui, p: Pal, m: &Msg, i: usize, can_edit: bool, can_regen: 
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                ui.add_space(-6.0); // Symbol buendig mit dem Text (der Klickbereich ist breiter als das Symbol)
                 if tiny(ui, p, Ico::Copy, "Antwort kopieren") {
                     act = Some(Action::Copy(m.text.clone()));
                 }
                 if can_regen && tiny(ui, p, Ico::Refresh, "Neu erzeugen") {
                     act = Some(Action::Regen);
                 }
+                // geteilte Ansicht: Antwort an das andere Fenster schicken
+                if can_fwd && can_edit && tiny(ui, p, Ico::Forward, "An das andere Fenster senden") {
+                    act = Some(Action::Forward(m.text.clone()));
+                }
             });
         }
         Role::Tool => tool_card(ui, p, m, i),
+        Role::Plan => plan_card(ui, p, &m.detail, !can_edit),
         Role::Error => {
             ui.label(RichText::new(&m.text).color(p.err));
         }
     }
     act
+}
+
+/// Aufgabenliste als Karte: Rahmen, Ueberschrift mit Fortschritt und je Schritt ein Symbol
+/// (gestrichelter Kreis = wartet, drehender Ring = laeuft, Haken = fertig).
+fn plan_card(ui: &mut egui::Ui, p: Pal, detail: &str, running: bool) {
+    let items: Vec<(u8, &str)> = detail
+        .lines()
+        .map(|l| {
+            let (st, t) = l.split_once('\t').unwrap_or(("0", l));
+            (st.parse().unwrap_or(0), t)
+        })
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let done = items.iter().filter(|i| i.0 == 2).count();
+    let time = ui.input(|i| i.time) as f32;
+    Frame::new().fill(p.input).stroke(Stroke::new(1.0_f32, p.border)).corner_radius(12).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let head = if done == items.len() { format!("Plan erledigt · {done} von {}", items.len()) } else { format!("Plan · {done} von {} erledigt", items.len()) };
+        ui.label(RichText::new(head).font(FontId::new(15.0, FontFamily::Name("bold".into()))));
+        for (st, text) in &items {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                let c = rect.center();
+                let st_ = *st;
+                match st_ {
+                    2 => {
+                        ui.painter().circle_filled(c, 7.0, p.weak);
+                        paint_ico(ui.painter(), c, 9.0, Ico::Check, p.bg);
+                    }
+                    1 => {
+                        ui.painter().circle_stroke(c, 7.0, Stroke::new(1.5_f32, p.border));
+                        // Ring mit Luecke, dreht sich solange das Modell arbeitet
+                        let start = if running { time * 270.0 } else { -90.0 };
+                        let pts: Vec<egui::Pos2> = (0..=24)
+                            .map(|k| {
+                                let a = (start + 270.0 * k as f32 / 24.0).to_radians();
+                                egui::pos2(c.x + 7.0 * a.cos(), c.y + 7.0 * a.sin())
+                            })
+                            .collect();
+                        ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8_f32, p.text)));
+                    }
+                    _ => {
+                        for k in 0..10 {
+                            let a0 = 36.0 * k as f32;
+                            let pts: Vec<egui::Pos2> = (0..=3)
+                                .map(|j| {
+                                    let a = (a0 + 20.0 * j as f32 / 3.0).to_radians();
+                                    egui::pos2(c.x + 7.0 * a.cos(), c.y + 7.0 * a.sin())
+                                })
+                                .collect();
+                            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.5_f32, p.weak)));
+                        }
+                    }
+                }
+                let rt = RichText::new(*text).size(15.0);
+                ui.add(egui::Label::new(match st_ {
+                    1 => rt.color(p.text),
+                    2 => rt.color(p.weak).strikethrough(),
+                    _ => rt.color(p.weak),
+                }).wrap());
+            });
+        }
+    });
+    if running && items.iter().any(|i| i.0 == 1) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+    }
 }
 
 /// A tool step: one line, expands to show input/output; diffs get red/green lines.
@@ -1725,6 +2352,7 @@ fn chip(ui: &mut egui::Ui, p: Pal, path: &str, removable: bool) -> bool {
     let mut hit = false;
     Frame::new().fill(p.border).corner_radius(8).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.set_min_height(20.0); // feste Zeilenhoehe: Name und Entfernen-Symbol auf einer Linie
             ui.spacing_mut().item_spacing.x = 4.0;
             let r = ui.add(egui::Label::new(RichText::new(backend::trunc(&file_name(path), 28)).size(12.0)).sense(Sense::click()));
             let r = r.on_hover_text(path);
@@ -1844,7 +2472,8 @@ fn table(ui: &mut egui::Ui, p: Pal, rows: &[Vec<String>], salt: usize) {
     }
     Frame::new().stroke(Stroke::new(1.0_f32, p.border)).corner_radius(8).inner_margin(Margin::same(8)).show(ui, |ui| {
         egui::ScrollArea::horizontal().id_salt(("table", salt, rows.len())).show(ui, |ui| {
-            egui::Grid::new(("grid", salt, rows.len(), ui.next_auto_id())).striped(true).spacing(Vec2::new(18.0, 6.0)).show(ui, |ui| {
+            // ohne Streifen: deren Hintergrund ragte rechts ueber den Rahmen hinaus
+            egui::Grid::new(("grid", salt, rows.len(), ui.next_auto_id())).striped(false).spacing(Vec2::new(22.0, 8.0)).show(ui, |ui| {
                 for (r, row) in rows.iter().enumerate() {
                     for c in row {
                         ui.vertical(|ui| {
@@ -1977,13 +2606,14 @@ fn code_block(ui: &mut egui::Ui, p: Pal, lang: &str, code: &str) -> bool {
     Frame::new().fill(p.code).corner_radius(10).inner_margin(Margin::same(12)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
+            ui.set_min_height(22.0);
             ui.label(RichText::new(if lang.is_empty() { "code" } else { lang }).size(11.0).color(p.weak));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let id = ui.id().with(("copied", code.len(), lang));
                 let t = ui.ctx().data(|d| d.get_temp::<f64>(id));
                 let now = ui.input(|i| i.time);
                 let label = if t.is_some_and(|t| now - t < 1.5) { "Kopiert" } else { "Kopieren" };
-                if ghost(ui, p, Some(if label == "Kopiert" { Ico::Check } else { Ico::Copy }), label, p.weak, false).clicked() {
+                if ghost_h(ui, p, Some(if label == "Kopiert" { Ico::Check } else { Ico::Copy }), label, p.weak, false, 22.0).clicked() {
                     copy = true;
                     ui.ctx().data_mut(|d| d.insert_temp(id, now));
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(1600));
@@ -1993,7 +2623,7 @@ fn code_block(ui: &mut egui::Ui, p: Pal, lang: &str, code: &str) -> bool {
         ui.add_space(2.0);
         // einfarbig: Code in Textfarbe, ohne bunte Syntaxfarben
         egui::ScrollArea::horizontal().id_salt(("code", code.len())).show(ui, |ui| {
-            let job = egui::text::LayoutJob::simple_singleline(code.trim_end().to_string(), FontId::monospace(13.0), p.text);
+            let job = egui::text::LayoutJob::simple(code.trim_end().to_string(), FontId::monospace(13.0), p.text, f32::INFINITY);
             ui.add(egui::Label::new(job).selectable(true).extend());
         });
     });
@@ -2038,6 +2668,83 @@ fn save_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), S
     e.set_color(png::ColorType::Rgba);
     e.set_depth(png::BitDepth::Eight);
     e.write_header().and_then(|mut w| w.write_image_data(rgba)).map_err(|e| e.to_string())
+}
+
+/// Wie viel Prozent eines Limits genutzt sind. Ein abgelaufenes Fenster beginnt wieder bei 0.
+fn limit_pct(l: &Limit) -> Option<f32> {
+    let expired = l.reset.is_some_and(|r| r <= now());
+    if expired {
+        Some(0.0)
+    } else {
+        l.pct.or((l.status == "rejected").then_some(100.0)).or((l.status == "allowed").then_some(0.0))
+    }
+}
+
+/// Punkte entlang des Rands eines Rechtecks mit runden Ecken, oben in der Mitte beginnend, im Uhrzeigersinn.
+fn perimeter(rect: egui::Rect, r: f32) -> Vec<egui::Pos2> {
+    use egui::pos2;
+    let r = r.min(rect.height() / 2.0).min(rect.width() / 2.0);
+    let (l, t, rt, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let mut v = vec![pos2(rect.center().x, t), pos2(rt - r, t)];
+    let arc = |v: &mut Vec<egui::Pos2>, cx: f32, cy: f32, a0: f32| {
+        for i in 1..=10 {
+            let a = (a0 + 90.0 * i as f32 / 10.0).to_radians();
+            v.push(pos2(cx + r * a.cos(), cy + r * a.sin()));
+        }
+    };
+    arc(&mut v, rt - r, t + r, -90.0);
+    v.push(pos2(rt, b - r));
+    arc(&mut v, rt - r, b - r, 0.0);
+    v.push(pos2(l + r, b));
+    arc(&mut v, l + r, b - r, 90.0);
+    v.push(pos2(l, t + r));
+    arc(&mut v, l + r, t + r, 180.0);
+    v.push(pos2(rect.center().x, t));
+    v
+}
+
+/// Der Anfang eines Linienzugs bis zum Anteil `frac` seiner Gesamtlaenge.
+fn take_fraction(pts: &[egui::Pos2], frac: f32) -> Vec<egui::Pos2> {
+    let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let mut left = total * frac.clamp(0.0, 1.0);
+    let mut out = vec![pts[0]];
+    for w in pts.windows(2) {
+        let d = w[0].distance(w[1]);
+        if left >= d {
+            out.push(w[1]);
+            left -= d;
+        } else {
+            out.push(w[0] + (w[1] - w[0]) * (left / d.max(0.001)));
+            break;
+        }
+    }
+    out
+}
+
+/// Fortschritts-Rand um ein Rechteck (z. B. die Chatbox).
+fn paint_limit_border(painter: &egui::Painter, rect: egui::Rect, radius: f32, frac: f32, col: Color32) {
+    if frac <= 0.0 {
+        return;
+    }
+    let pts = take_fraction(&perimeter(rect, radius), frac);
+    painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, col)));
+}
+
+/// Kleiner Fortschrittskreis (wie ein Ladering): Spur plus Bogen, oben beginnend.
+fn paint_limit_ring(painter: &egui::Painter, c: egui::Pos2, radius: f32, frac: f32, col: Color32, track: Color32) {
+    painter.circle_stroke(c, radius, Stroke::new(2.5_f32, track));
+    let f = frac.clamp(0.0, 1.0);
+    if f <= 0.0 {
+        return;
+    }
+    let segs = ((48.0 * f).ceil() as usize).max(2);
+    let pts: Vec<egui::Pos2> = (0..=segs)
+        .map(|i| {
+            let a = (-90.0 + 360.0 * f * i as f32 / segs as f32).to_radians();
+            egui::pos2(c.x + radius * a.cos(), c.y + radius * a.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, col)));
 }
 
 fn bar(ui: &mut egui::Ui, p: Pal, l: &Limit) {
@@ -2118,6 +2825,44 @@ fn main() -> eframe::Result {
         println!("[antwort] {}", text.trim().replace('\n', " "));
         for (n, size, vram) in backend::ollama_ps(&url) {
             println!("[geladen] {n}: {size} MB gesamt, {vram} MB GPU, {} MB RAM", size - vram);
+        }
+        return Ok(());
+    }
+    // test switch: --ask-cli <claude|codex|agy|opencode> <modell|-> <prompt> [ordner] schickt EINE Anfrage durch
+    // das normale Backend und gibt alle Ereignisse als Zeilen aus (Standardausgabe umleiten, es gibt keine Konsole)
+    if args.get(1).map(String::as_str) == Some("--ask-cli") {
+        let provider = match args.get(2).map(String::as_str) {
+            Some("claude") => Provider::Claude,
+            Some("codex") => Provider::Codex,
+            Some("agy") => Provider::Agy,
+            _ => Provider::OpenCode,
+        };
+        let model = args.get(3).filter(|m| m.as_str() != "-").cloned().unwrap_or_default();
+        let req = Req {
+            provider,
+            model,
+            prompt: args.get(4).cloned().unwrap_or_default(),
+            dir: args.get(5).cloned().unwrap_or_else(|| ".".into()),
+            session: None,
+            auto: false,
+            history: vec![],
+            ollama: backend::OLLAMA_DEFAULT.into(),
+            files: vec![],
+            num_gpu: None,
+        };
+        let job = backend::start(req, egui::Context::default());
+        for ev in job.rx.iter() {
+            match ev {
+                Ev::Text(t, b) => println!("[text{}] {}", if b { "+" } else { "" }, t.replace('\n', "\\n")),
+                Ev::Tool(t, d) => println!("[werkzeug] {t} | {}", d.replace('\n', " ").chars().take(120).collect::<String>()),
+                Ev::Plan(p) => println!("[plan] {p:?}"),
+                Ev::Session(s) => println!("[sitzung] {s}"),
+                Ev::Usage(u) => println!("[usage] {} Anfragen, {} ein, {} aus, {} cache", u.requests, u.input, u.output, u.cached),
+                Ev::Limits(l) => println!("[limits] {:?}", l.iter().map(|x| (x.label.clone(), x.pct)).collect::<Vec<_>>()),
+                Ev::Error(e) => println!("[fehler] {e}"),
+                Ev::Done => break,
+                _ => {}
+            }
         }
         return Ok(());
     }

@@ -35,6 +35,11 @@ Claude Code and Codex are great, but they live in the terminal. Pulsar puts them
 | 🔧 **Tool steps** | Each command or file edit folds open to show its output or a red/green diff |
 | 🔀 **Parallel chats** | Several chats can run at the same time. A pulsing dot marks chats that are working, a green dot marks new replies |
 | ↻ **Regenerate & edit** | Re-run the last answer, or edit an earlier message and continue from there |
+| 🧭 **More agents** | Besides Claude Code, Codex and Ollama you can pick **Antigravity** (`agy`, Gemini models, weekly limit shown) and **OpenCode** (any provider or its free models) in the model menu. They are detected automatically when installed |
+| 🪟 **Split view** | Two chat windows side by side, each with its own model (e.g. Claude and Codex, or Claude and a local model). The arrow under an answer sends it to the other window; *Weitergabe* does that automatically (A → B or back and forth, 1 to 5 rounds) so two models can review each other's work |
+| ✅ **Plan card** | When Claude Code or Codex make a to-do list for a bigger job, it shows as a card in the chat: waiting steps (dashed circle), the current step (turning ring) and finished steps (check), updated live |
+| ⭕ **Limit display** | Your Claude Code / Codex usage limit shows as a line around the chat box that fills up as you use more, or as a small ring next to the send button. Colour, which limit and a red warning at 90 % are set under *Darstellung* |
+| 📌 **Rename & pin** | Double-click a chat (or right-click → *Umbenennen*) to rename it; *Anheften* keeps important chats at the top of the sidebar |
 | 🔍 **Search** | Searches chat titles and contents from the sidebar |
 | 📤 **Export** | Right-click a chat and choose *Als Markdown exportieren* |
 | 🔔 **Notifications** | A Windows toast appears when a reply finishes while Pulsar is in the background |

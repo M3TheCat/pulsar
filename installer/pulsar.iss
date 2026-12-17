@@ -8,6 +8,7 @@
 ; Anderer Exe-Ordner:  ISCC.exe /DExeDir=..\anderer\ordner installer\pulsar.iss
 
 #define AppName "Pulsar"
+#define AppDir "Pulsar"
 #define AppVersion "0.1.0"
 #ifndef ExeDir
   #define ExeDir "..\target\release"
@@ -19,8 +20,8 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppName}
-DefaultDirName={autopf}\{#AppName}
-DefaultGroupName={#AppName}
+DefaultDirName={autopf}\{#AppDir}
+DefaultGroupName={#AppDir}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
