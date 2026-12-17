@@ -1,0 +1,7 @@
+/target
+*.pdb
+.claude/
+.vscode/
+.idea/
+Thumbs.db
+/installer/Output/

@@ -1,0 +1,25 @@
+[package]
+name = "pulsar"
+version = "0.1.0"
+edition = "2021"
+description = "Pulsar: Windows desktop app for Claude Code, Codex and local Ollama models"
+readme = "README.md"
+license = "MIT"
+keywords = ["claude", "codex", "ollama", "llm", "egui"]
+publish = false
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", default-features = false, features = ["json"] }
+rfd = "0.15"
+egui_extras = { version = "0.33", default-features = false, features = ["syntect"] }
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+png = "0.17"
+
+[profile.release]
+strip = true
+
+[build-dependencies]
+embed-resource = "3"
