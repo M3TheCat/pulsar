@@ -28,6 +28,14 @@ struct Pal {
     code: Color32,
     input: Color32,
     err: Color32,
+    a: f32, // window opacity 0..1 for the big background panels (1 = opaque)
+}
+
+impl Pal {
+    /// Colour of a large background surface, faded by the transparency slider.
+    fn glass(&self, c: Color32) -> Color32 {
+        c.gamma_multiply(self.a)
+    }
 }
 
 fn hex(v: u32) -> Color32 {
@@ -46,6 +54,7 @@ fn pal(dark: bool) -> Pal {
             code: hex(0x1f1f1f),
             input: hex(0x1f1f1f),
             err: hex(0xe5534b),
+            a: 1.0,
         }
     } else {
         Pal {
@@ -58,16 +67,17 @@ fn pal(dark: bool) -> Pal {
             code: hex(0xf7f7f7),
             input: hex(0xffffff),
             err: hex(0xc9372c),
+            a: 1.0,
         }
     }
 }
 
-fn apply_theme(ctx: &egui::Context, dark: bool) {
+fn apply_theme(ctx: &egui::Context, dark: bool, a: f32) {
     let p = pal(dark);
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    v.panel_fill = p.bg;
-    v.window_fill = p.bg;
+    v.panel_fill = p.bg.gamma_multiply(a);
+    v.window_fill = p.bg; // popups and menus stay readable
     v.extreme_bg_color = p.input;
     v.faint_bg_color = p.bubble;
     v.code_bg_color = p.code;
@@ -152,7 +162,7 @@ struct App {
     rename: Option<(u64, String)>,
     rename_focus: bool,
     dark: bool, // effective theme (may follow Windows)
-    themed: Option<bool>,
+    themed: Option<(bool, u32)>,
     focused: bool,
     setup: Arc<Mutex<backend::Setup>>,
     was_busy: bool,
@@ -588,7 +598,7 @@ impl App {
     // ---------- UI ----------
 
     fn sidebar(&mut self, ctx: &egui::Context, p: Pal) {
-        let frame = Frame::new().fill(p.side).inner_margin(Margin::same(12));
+        let frame = Frame::new().fill(p.glass(p.side)).inner_margin(Margin::same(12));
         egui::SidePanel::left("side").exact_width(240.0).resizable(false).frame(frame).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 logo(ui, 22.0, p.border);
@@ -786,7 +796,7 @@ impl App {
     }
 
     fn composer(&mut self, parent: &mut egui::Ui, p: Pal) {
-        let frame = Frame::new().fill(p.bg).inner_margin(Margin { left: 0, right: 0, top: 6, bottom: 18 });
+        let frame = Frame::new().fill(p.glass(p.bg)).inner_margin(Margin { left: 0, right: 0, top: 6, bottom: 18 });
         let panel_id = parent.id().with("composer");
         egui::TopBottomPanel::bottom(panel_id).frame(frame).show_separator_line(false).show_inside(parent, |ui| {
             let (mut do_send, mut do_stop, mut do_paste) = (false, false, false);
@@ -803,7 +813,7 @@ impl App {
                 }
                 let limit = self.limit_info(p);
                 let comp = Frame::new()
-                    .fill(p.input)
+                    .fill(p.input.gamma_multiply(p.a.max(0.45))) // keep the input box visible
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(20)
                     .inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 8 })
@@ -962,7 +972,7 @@ impl App {
     /// Kopfzeile eines Fensters der geteilten Ansicht: Abzeichen A/B und Chat-Titel.
     fn pane_header(&mut self, parent: &mut egui::Ui, p: Pal, idx: usize) {
         let id = parent.id().with("pane_head");
-        let frame = Frame::new().fill(p.bg).inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 2 });
+        let frame = Frame::new().fill(p.glass(p.bg)).inner_margin(Margin { left: 16, right: 16, top: 10, bottom: 2 });
         egui::TopBottomPanel::top(id).frame(frame).show_separator_line(false).show_inside(parent, |ui| {
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 24.0), Layout::left_to_right(Align::Center), |ui| {
                 let act = self.active == idx;
@@ -983,7 +993,7 @@ impl App {
     /// Leiste ueber den beiden Fenstern: Weitergabe zwischen den Modellen und Beenden.
     fn split_header(&mut self, ui: &mut egui::Ui, p: Pal) {
         let running = self.jobs.contains_key(&self.pane_cur(0)) || self.jobs.contains_key(&self.pane_cur(1));
-        Frame::new().fill(p.side).inner_margin(Margin::symmetric(16, 6)).show(ui, |ui| {
+        Frame::new().fill(p.glass(p.side)).inner_margin(Margin::symmetric(16, 6)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 30.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(RichText::new("Weitergabe").size(13.0).color(p.weak))
@@ -1122,7 +1132,7 @@ impl App {
     }
 
     fn messages(&mut self, parent: &mut egui::Ui, p: Pal) {
-        egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show_inside(parent, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().fill(p.glass(p.bg))).show_inside(parent, |ui| {
             // drag & drop: overlay while hovering, attach on drop (nur im Fenster unter dem Mauszeiger)
             let over = ui.rect_contains_pointer(ui.max_rect());
             let (hovering, dropped) = ui.input(|i| {
@@ -1315,6 +1325,9 @@ impl App {
             if let Some(i) = seg(ui, p, &["Klein", "Normal", "Groß", "Sehr groß"], cur) {
                 self.d.zoom = SIZES[i];
             }
+        });
+        item(ui, p, "Transparenz", "Macht das Fenster durchsichtig. 0 % = normal, 100 % = nur Text und Eingabefeld bleiben sichtbar.", |ui| {
+            ui.add(egui::Slider::new(&mut self.d.transparency, 0..=100).suffix(" %").trailing_fill(true));
         });
         ui.add_space(4.0);
         ui.label(RichText::new("Limit-Anzeige").size(15.0).strong());
@@ -1916,15 +1929,21 @@ fn seg(ui: &mut egui::Ui, p: Pal, opts: &[&str], sel: usize) -> Option<usize> {
 }
 
 impl eframe::App for App {
+    /// Fully transparent clear colour; the panels paint their own (fadeable) backgrounds.
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.dark = if self.d.follow_system {
             ctx.system_theme().map_or(self.d.dark, |t| t == egui::Theme::Dark)
         } else {
             self.d.dark
         };
-        if self.themed != Some(self.dark) {
-            apply_theme(ctx, self.dark);
-            self.themed = Some(self.dark);
+        let a = 1.0 - self.d.transparency.min(100) as f32 / 100.0;
+        if self.themed != Some((self.dark, self.d.transparency)) {
+            apply_theme(ctx, self.dark, a);
+            self.themed = Some((self.dark, self.d.transparency));
         }
         if (ctx.zoom_factor() - self.d.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(self.d.zoom);
@@ -1935,12 +1954,13 @@ impl eframe::App for App {
             self.refresh_models(ctx); // after an install, Ollama may now be running
         }
         self.was_busy = busy;
-        let p = pal(self.dark);
+        let mut p = pal(self.dark);
+        p.a = a;
         self.set_live(0);
         self.sidebar(ctx, p);
         self.d.cur2 = self.pane_cur(1);
         if self.d.split {
-            egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| {
+            egui::CentralPanel::default().frame(Frame::new().fill(p.glass(p.bg))).show(ctx, |ui| {
                 self.split_header(ui, p);
                 let rect = ui.available_rect_before_wrap();
                 ui.columns(2, |cols| {
@@ -1951,7 +1971,7 @@ impl eframe::App for App {
                 ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, p.border));
             });
         } else {
-            egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ctx, |ui| self.pane_ui(ui, p, 0));
+            egui::CentralPanel::default().frame(Frame::new().fill(p.glass(p.bg))).show(ctx, |ui| self.pane_ui(ui, p, 0));
         }
         self.set_live(0);
         if self.settings_open {
@@ -2885,6 +2905,7 @@ fn main() -> eframe::Result {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Pulsar")
+            .with_transparent(true)
             .with_inner_size([1080.0, 740.0])
             .with_min_inner_size([700.0, 460.0])
             .with_icon(egui::IconData { rgba: include_bytes!("../assets/pulsar.rgba").to_vec(), width: 64, height: 64 }),

@@ -180,6 +180,8 @@ pub struct Data {
     pub show_tools: bool,
     pub ollama_url: String,
     pub notify: bool,
+    /// Window transparency in percent: 0 = opaque, 100 = background fully see-through.
+    pub transparency: u32,
     /// Ollama GPU layers per model; missing = automatic, 0 = CPU only.
     pub gpu_layers: std::collections::HashMap<String, i64>,
     /// Limit-Anzeige: 0 = Rand um die Chatbox, 1 = kleiner Kreis, 2 = aus
@@ -209,6 +211,7 @@ impl Default for Data {
         Data {
             follow_system: false,
             notify: true,
+            transparency: 0,
             gpu_layers: Default::default(),
             zoom: 1.0,
             enter_send: true,
