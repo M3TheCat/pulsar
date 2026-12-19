@@ -6,9 +6,18 @@
 
 <p align="center">
   <b>One small Windows app for Claude Code, Codex and local Ollama models.</b><br>
-  Rust + egui · no API key needed · ~6 MB single exe
+  Rust + egui · no API key needed · ~12 MB single exe
 </p>
 
+<p align="center">
+  <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3fa66b">
+  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-0078D4">
+  <img alt="Built with Rust" src="https://img.shields.io/badge/built%20with-Rust-000000?logo=rust">
+</p>
+
+<p align="center">
+  <img src="docs/hero-dark.png" width="860" alt="Pulsar: chat with plan card, tool steps, table and code block">
+</p>
 
 ---
 
@@ -47,6 +56,31 @@ Claude Code and Codex are great, but they live in the terminal. Pulsar puts them
 | 🧮 **GPU / RAM placement** | Pulsar reads your VRAM and RAM and rates each model: fully on the GPU, split between GPU and RAM, or too big. Per model you can choose *Auto*, *All GPU*, *CPU only* or a GPU-layer slider. A bar shows the real split once a model is loaded |
 | 🌗 **Themes** | Light, dark or follow Windows, with four text sizes |
 | 🪟 **Transparency** | A slider from 0 to 100 % makes the window background see-through (text, bubbles and settings stay readable) |
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/split-view.png" alt="Split view with two models side by side"><br>
+      <b>Split view.</b> Two chats side by side, each with its own model. The arrow under an answer hands it to the other window, so two models can review each other's work.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/transparency.png" alt="Pulsar with a see-through window"><br>
+      <b>See-through window.</b> A slider from 0 to 100 % fades the background. Text, bubbles and code blocks stay readable.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/light.png" alt="Pulsar in light mode"><br>
+      <b>Light and dark.</b> Pick a theme or follow Windows. The line around the chat box fills up with your Claude Code / Codex usage limit.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/settings.png" alt="Appearance settings"><br>
+      <b>Make it yours.</b> Text size, transparency, how and where the limit is shown, and its colour.
+    </td>
+  </tr>
+</table>
 
 ## Getting started
 
